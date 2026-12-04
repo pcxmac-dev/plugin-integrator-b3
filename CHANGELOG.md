@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.4.1 (2026-12-04)
+
+A day without a session is a gap, never a file to wait for; the listings come from every file held. The user,
+2026-12-03/04: "If there is no official holiday leave a gap" and "Its okay to have empty space as long as its congruent
+with like exchange entities". With B3's 2024, 2025 and 2026 files imported, PETR4.SA was never fully filled and its page
+said "1 symbols wait for files not imported yet" while no file was wanted.
+
+- **A year's file answers to its reach** (`YearIndex.reach`, `year_reach`): its last session, or the day before the
+  day it was made (its header's date, `made_on`; kept in the index as `made`, read once from the zip's first record
+  for an index built before, `header_made`), never past Dec 31 nor today. `held_spans` and `bar_pages` use it: a
+  weekday up to it with no record is asked, answered with no bar and recorded by the collector (its rule for any
+  feed's held span that answers nothing), so it is a gap, never `NotHeld`, the symbol filled, whatever the calendar
+  says of it.
+- **B3's calendar judges the history too** (`history_calendar`): the library's world_calendar is built from 30 days
+  back, so every older weekday was one it could not judge, and Dec 31 of 2024 and of 2025 (B3 closed; the real files
+  were made at 00:09 and 00:15 that night, so they cannot answer for it) broke the held spans: the collector left them
+  out for good. An older day is now judged by the same calendar (exchange_calendars' BVMF) from 1995-01-02 to today,
+  built once (a tenth of a second); its sessions are the three real yearly files' days exactly (2024, 2025 and 2026 to
+  Dec 3, checked read-only on 2026-12-04).
+- **A copy ending early is wanted again** (`wanted_files`): a past year's file held whose reach ends before days the
+  calendar calls sessions, with no daily file for them, is listed again ("the copy held ends ..."), so a symbol never
+  waits for a file the page does not list. This year's files are counted to the year's file's reach too.
+- **The listings** (`_recent`): the newest yearly file's (every listing of the year, as its latest record names it)
+  with every daily file held after that file's last session over them. Until now the newest five daily files alone
+  gave them whenever one was held, so one session's file imported after the years' shrank the directory to that
+  session's papers. A listing missing from the newest files is retired only by the directory's own guarded rule.
+  Without a yearly file, the newest five daily files, as before.
+- Tests (tests/test_b3_gaps.py): Dec 31 with no record in a year's file made on Jan 2 is a gap with a calendar calling
+  every weekday a session (no bar, no NotHeld, the run leaves nothing out, nothing wanted); the reach's cases; an index
+  built by 0.4.0 keeps its reach from the zip; a copy made on Dec 31 at night waits and is wanted again only when the
+  calendar calls Dec 31 a session; B3's calendar's Dec 31 of 2024 and 2025 from the history; the listings of the years
+  with a session's file after them. Each fails with its fix undone (logs: Desktop/planning/logs/2026-12-03/b3-manual,
+  gap-*).
+
 ## 0.4.0 (2026-12-03)
 
 Manual downloads (plugin API 2.5, liminal-libs 1.114.0; the user, 2026-12-03: "in the case where downloading

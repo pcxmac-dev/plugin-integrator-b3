@@ -39,12 +39,16 @@ before anything is sent.
 
 `B3_HISTORY_YEARS` (default 2: the current year and the one before; the Plugins view or the key script set it) says
 how many years are kept; the feed's history floor is January 1 of the earliest of them, never before 1995-01-02. A
-weekday without a file is a day without a session only when B3's calendar (the library's, from exchange_calendars)
-says so; otherwise the symbol waits for its file.
+year's file answers for every day of its year to its reach: its last session, or the day before the day it was made
+(its header says), when that is later. A weekday up to it with no record had no session: it is a gap (no bar, never
+waited for, the symbol filled), whatever the calendar says of it. A weekday after it, without a file, is a day without
+a session only when B3's calendar (exchange_calendars' BVMF: the library's for the recent days, the same calendar over
+the history for the older ones) says so; otherwise the symbol waits for its file, and its page wants it (a past year's
+copy taken before the year ended is wanted again).
 
 The listings (`listings("BVMF")`, the directory's) and a listing's record (its name as B3 writes
-it, `PETROBRAS PN N2`, its ISIN, no listing date) come from the last five sessions' files, then
-from the yearly files kept here. Its plan (10 requests a minute, 100 a run, 400 a day, `b3`) is kept as the
+it, `PETROBRAS PN N2`, its ISIN, no listing date) come from the newest yearly file kept here with every session's
+file after it over it (with no yearly file, the last five sessions' files), then from the other yearly files. Its plan (10 requests a minute, 100 a run, 400 a day, `b3`) is kept as the
 delivery scheme's cost model; it limits nothing now.
 
 A Liminal provider plugin released on its own. The app finds it through the entry point group

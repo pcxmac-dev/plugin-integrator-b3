@@ -205,9 +205,9 @@ def test_held_spans_and_held_since(tmp_path):
                                                      "COTAHIST_D03112026.TXT"))
     src = _source(folder, today=date(2026, 11, 4), sessions=lambda d: d not in (date(2026, 11, 2), date(2025, 12, 31)))
     t = lambda d: ms(datetime(d.year, d.month, d.day, tzinfo=ET))  # noqa: E731
-    # 2025 to its last session, Dec 31 no session: bridged to nothing (Jan 1 2026 on not held); the weekend and Finados
-    # bridged between Oct 30 and Nov 3
-    assert src.held_spans("day") == [(t(date(2025, 1, 1)), t(date(2025, 12, 31))),
+    # 2025 to Dec 31: its file made on Jan 2 2026 answers for the whole year (0.4.1: its reach; Jan 1 2026 on not held);
+    # the weekend and Finados bridged between Oct 30 and Nov 3
+    assert src.held_spans("day") == [(t(date(2025, 1, 1)), t(date(2026, 1, 1))),
                                      (t(date(2026, 10, 29)), t(date(2026, 11, 4)))]
     synced = datetime.now(ET) + timedelta(minutes=5)
     assert not src.held_since(synced) and not src.held_since(None)

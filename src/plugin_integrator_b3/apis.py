@@ -70,7 +70,7 @@ COTAHIST = Api(
         Area(DAILY, "COTAHIST_D{DDMMYYYY}.ZIP: one session, every paper's day, for the sessions of the current year; "
                     "out the evening of the session", FILES_PAGE,
              covered="the recent sessions, imported by you into sources/b3/daily/; the directory and records from the "
-                     "last five held"),
+                     "newest year's file and the sessions after it (the last five held, without a year's file)"),
         Area(FRAME, "type 00, the file's name, origin and date; type 99, the count of its records", LAYOUT,
              covered="checked: a file begins with its header, and the trailer's count matches the records read (a "
                      "file cut short is an error, never a short history)"),

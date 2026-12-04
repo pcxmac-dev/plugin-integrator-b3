@@ -29,6 +29,7 @@ from liminal_libs.symbols import resolve
 
 import plugin_integrator_b3
 from plugin_integrator_b3 import BASE_URL, MANUAL, PER_DAY, PER_RUN, TIER, history_years
+from plugin_integrator_b3 import client
 from plugin_integrator_b3.client import (B3Source, YearIndex, b3_code, b3_session, first_day, listing_type, read_file,
                                       read_quote)
 
@@ -366,6 +367,7 @@ def test_b3s_calendar_tells_a_holiday_from_a_session(monkeypatch):
             return day not in ("2026-11-02", "2026-11-20")
 
     monkeypatch.setattr(sessions, "world_calendar", lambda name: Calendar() if name == "BVMF" else None)
+    monkeypatch.setattr(client, "history_calendar", lambda: None)  # (0.4.1: the history's, test_b3_gaps.py)
     assert b3_session(FINADOS) is False and b3_session(date(2026, 11, 20)) is False and b3_session(date(2026, 10, 30)) is True
     assert b3_session(date(1995, 1, 2)) is None and b3_session(date(2028, 1, 3)) is None  # outside the calendar's span
     monkeypatch.setattr(sessions, "world_calendar", lambda name: (_ for _ in ()).throw(ImportError("no exchange_calendars")))
