@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.0 (2026-12-03)
+
+Manual downloads (plugin API 2.5, liminal-libs 1.114.0; the user, 2026-12-03: "in the case where downloading
+automatically is forbidden, allow for the plugin tab, to either download them manually, or to proxy to a browser to
+allow manually downloading, and then searching the computer for the recent download"). B3's terms forbid automated
+collection ("vedada a coleta automatizada"), so automatic downloads are off for good:
+
+- `B3Plugin.manual` (the library's `ManualDownloads`): the reason in B3's words, the terms' two links (Portuguese and
+  English), the page of the files, and the two kinds of file it takes: a session's (`COTAHIST_D<DDMMYYYY>.ZIP`, into
+  `sources/b3/daily/`, new) and a year's (`COTAHIST_A<YYYY>.ZIP`, into `sources/b3/` as before, with its index).
+- `build` gives the source the library's `ManualClient`: every request refused before anything is sent. The network
+  code is gone (`B3Session`, `B3Source._fetch`, the daily request, the public client, the limiter and the machine's
+  caps); the tier, rate and caps stay declared as the scheme's cost model.
+- `wanted` (client.wanted_files): the files it wants and does not hold, newest first, for its page.
+- `check_file` (client.check): a file you gave, checked as its downloads were (the zip's guards, the header naming its
+  year, the trailer's count, every record of its own session or year, the history kept, a year's file no older than
+  the one held) before it is kept.
+- The source reads only its folder: `held_spans` (the days held, for the collector, which asks nothing else),
+  `held_since` (a file imported after a symbol's last sync makes it due), `NotHeld` for a weekday not held unless B3's
+  calendar calls it no session. The listings and records come from the newest five session files held, else the
+  newest year's index. A held file that cannot be read is no longer deleted by the run: it is said, in words, and
+  importing it again replaces it.
+- `NEEDS` has no internet row: it fetches nothing, your browser does. `limits`, `about`, `FILES.holds`, the card's
+  calls (none used now) and areas say so.
+- Tests: the reading tests on files placed in a tmp folder (no FakeSession, no request), the wanted files, the
+  checks, the held spans, and an import end to end from a tmp folder standing in for Downloads. LICENSE untouched.
+
 ## 0.3.2 (2026-11-27)
 
 A year's index is read from a data folder named relative to where the app runs (item 14's review, A5). 0.3.1 opened

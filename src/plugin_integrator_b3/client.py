@@ -1,10 +1,13 @@
 """B3's COTAHIST files (the exchange's own quotes files, no key): every cash-market listing's day on
 B3 (Sao Paulo, MIC BVMF) from the daily file of each session and the yearly file of each year.
 
-The files are at https://bvmf.bmfbovespa.com.br/InstDados/SerHist/ (checked 2026-11-02 with one
-request, the daily file of Friday 2026-10-30: HTTP 200, application/x-zip-compressed, 588 KB, served
-by Cloudflare, the certificate chain verified by certifi, Last-Modified 23:55 UTC that evening, so a
-session's file is out about three hours after its close):
+Nothing is downloaded automatically (0.4.0, plugin API 2.5: B3's terms forbid automated collection, "vedada a coleta
+automatizada"): the person downloads the files in their own browser from the addresses below, and imports them on the
+plugin's page (liminal_libs.sources.manual), which copies each into the plugin's folder after `check` passed. This
+module reads only what is in that folder. The files are at https://bvmf.bmfbovespa.com.br/InstDados/SerHist/
+(checked 2026-11-02 with one request, before automatic downloads were turned off: the daily file of Friday 2026-10-30,
+HTTP 200, application/x-zip-compressed, 588 KB, Last-Modified 23:55 UTC that evening, so a session's file is out
+about three hours after its close):
 - COTAHIST_D{DDMMYYYY}.ZIP, one a session, every listing's day in it (16,811 records that day);
 - COTAHIST_A{YYYY}.ZIP, one a year, every session of the year so far (60 to 90 MB zipped, about a
   gigabyte of text, most of it options); never downloaded during the build or the tests.
@@ -32,6 +35,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import sqlite3
 import zipfile
 from contextlib import closing
@@ -40,16 +44,16 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
-import requests
-
-from liminal_libs.errors import NotEntitled, SourceError
+from liminal_libs.errors import NotEntitled, NotHeld, SourceError
 from liminal_libs.models import Exchange, Instrument, country, instrument_class, listing_ticker, suffix_mic
+from liminal_libs.sources import manual
 from liminal_libs.sources.archive import ET, Archive, bounds, ms
-from liminal_libs.sources.http import PublicClient, SameHostSession
+from liminal_libs.sources.manual import Checked, FileKind, Refused, Wanted
 
 from .apis import NAME as API_NAME
 from .facts import NOTES
 
+BASE_URL = "https://bvmf.bmfbovespa.com.br/InstDados/SerHist"  # the files' folder: opened in the person's browser
 MIC = "BVMF"
 B3 = Exchange("b3", 1, "B3", country("BR"), mic=MIC, acronym="B3", type="exchange")
 START = date(1995, 1, 2)  # the first session served: B3's files reach further back, in older currencies
@@ -60,8 +64,44 @@ KEPT_BDI = frozenset(STANDARD_LOT + FUNDS)
 RECORD = 245
 DAY_CACHE = 64  # daily files held in memory for the run (about 600 quotes each), the oldest let go
 LISTING_SESSIONS = 5  # the sessions whose files list the listings: a paper trading some days only is still listed
-REFRESH_GAP = 20  # weekdays past a yearly file's last session: more of them asked, and the file is fetched again
-LATE_DAYS = 7  # a session whose file is still missing after this many days is taken as one without a file
+REFRESH_GAP = 20  # sessions of this year not held: more of them, and the year's file is listed first (one for them all)
+DAILY_WANTED = 20  # session files listed at most
+DAILY_RE = re.compile(r"COTAHIST_D(\d{2})(\d{2})(\d{4})\.ZIP")
+YEARLY_RE = re.compile(r"COTAHIST_A(\d{4})\.ZIP")
+
+
+def _session_span(f) -> "tuple[date, date] | None":
+    try:
+        d = date(int(f["yyyy"]), int(f["mm"]), int(f["dd"]))
+    except (KeyError, ValueError):
+        return None
+    return d, d
+
+
+def _year_span(f) -> "tuple[date, date] | None":
+    try:
+        y = int(f["yyyy"])
+        return date(y, 1, 1), date(y, 12, 31)
+    except (KeyError, ValueError):
+        return None
+
+
+# the files a person imports (plugin API 2.5, liminal_libs.sources.manual): a session's, kept in daily/, and a year's,
+# kept in the plugin's folder with its index beside it
+DAILY = FileKind("daily", "a session's file", r"COTAHIST_D(?P<dd>\d{2})(?P<mm>\d{2})(?P<yyyy>\d{4})\.ZIP",
+                 "COTAHIST_D{dd}{mm}{yyyy}.ZIP", BASE_URL + "/COTAHIST_D{dd}{mm}{yyyy}.ZIP", _session_span,
+                 folder="daily/", max_bytes=8 << 20, max_unpacked=80 << 20)
+YEARLY = FileKind("yearly", "a year's file", r"COTAHIST_A(?P<yyyy>\d{4})\.ZIP", "COTAHIST_A{yyyy}.ZIP",
+                  BASE_URL + "/COTAHIST_A{yyyy}.ZIP", _year_span, folder="", max_bytes=256 << 20,
+                  max_unpacked=3 << 30)
+
+
+def daily_name(d: date) -> str:
+    return f"COTAHIST_D{d:%d%m%Y}.ZIP"
+
+
+def yearly_name(year: int) -> str:
+    return f"COTAHIST_A{year}.ZIP"
 
 
 def b3_code(ticker: str) -> str | None:
@@ -121,19 +161,6 @@ def b3_session(d: date) -> bool | None:
         return None
 
 
-class B3Session(SameHostSession):
-    """The client's session: a certificate chain that does not verify is reported at once, in words
-    (the library's client would try again four times, as for a dropped connection), and never worked
-    around: verification stays on."""
-
-    def get(self, url, **kwargs):
-        try:
-            return super().get(url, **kwargs)
-        except requests.exceptions.SSLError as e:
-            raise SourceError(0, "B3's certificate chain could not be verified (verification stays on; nothing was "
-                                 f"read): {type(e).__name__}: {str(e)[:160]}") from e
-
-
 @dataclass(frozen=True)
 class Quote:
     """One kept record: a listing's day."""
@@ -170,21 +197,34 @@ def read_quote(line: str) -> Quote | None:
                  {"t": day_ms(d), "o": o, "h": h, "l": l, "c": c, "v": v, "vw": vw if vw > 0 else None, "n": n})
 
 
-def quotes_in(lines) -> Iterator[Quote]:
+def quotes_in(lines, day: date | None = None, year: int | None = None, name: str = "the file") -> Iterator[Quote]:
     """The kept quotes of a COTAHIST text (its binary lines), the header and the trailer checked: the
     first line names COTAHIST, the trailer's count is the quotes' (a file cut short, or of another
-    layout, is an error: never a short history)."""
+    layout, is an error: never a short history). With `day` (a session's file) every record's date
+    (DATA, 3-10) is that day and the header names its year; with `year` (a year's file) every
+    record's date is in that year and the header names it (or the next: a year's file made in
+    January). A record of another day is an error in words, never quotes of the wrong session."""
     first, n, trailer = True, 0, None
+    want = f"{day:%Y%m%d}" if day is not None else None
+    years = ({str(day.year)} if day is not None else {str(year), str(year + 1)} if year is not None else None)
     for raw in lines:
         line = raw.decode("latin-1").rstrip("\r\n")
         if first:
             first = False
             if not line.startswith("00COTAHIST"):
                 raise SourceError(200, f"not a COTAHIST file (it begins {line[:24]!r})")
+            if years is not None and (line[10:11] != "." or line[11:15] not in years):
+                raise SourceError(200, f"{name}'s header names {line[2:15]!r}: not that "
+                                       + ("session's" if day is not None else "year's") + " file")
             continue
         kind = line[0:2]
         if kind == "01":
             n += 1
+            data = line[2:10]
+            if want is not None and data != want:
+                raise SourceError(200, f"a record of {data[:4]}-{data[4:6]}-{data[6:8]} in {name}: not that session's file")
+            if year is not None and data[:4] != str(year):
+                raise SourceError(200, f"a record of {data[:4]}-{data[4:6]}-{data[6:8]} in {name}: not that year's file")
             q = read_quote(line)
             if q is not None:
                 yield q
@@ -202,23 +242,28 @@ def quotes_in(lines) -> Iterator[Quote]:
         raise SourceError(200, f"the trailer counts {total:,} records, {n:,} read: cut short, or the layout changed")
 
 
-def _member(z: zipfile.ZipFile) -> str:
-    names = z.namelist()
-    if not names:
-        raise SourceError(200, "an empty zip")
-    return next((n for n in names if n.upper().endswith(".TXT")), names[0])
-
-
-def read_file(data: bytes) -> list[Quote]:
-    """A daily file's quotes, from the zip's bytes."""
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as z, z.open(_member(z)) as f:
-            out = list(quotes_in(f))
-    except zipfile.BadZipFile as e:
-        raise SourceError(200, f"not a zip ({e}; the answer begins {data[:16]!r})") from e
+def _read(source, kind: FileKind, day: date | None, name: str) -> list[Quote]:
+    """A session's file's quotes through the zip's guards (manual.open_archive: one text member, no path in a
+    name, not encrypted, its size and ratio capped) and capped reads (manual.capped, manual.records)."""
+    z, info = manual.open_archive(source, kind)
+    with z, manual.capped(z.open(info), kind.max_unpacked) as f:
+        out = list(quotes_in(manual.records(f), day=day, name=name))
     if not out:
-        raise SourceError(200, "no cash-market quotes in the file (its layout changed?)")
+        raise SourceError(200, f"no cash-market quotes in {name} (its layout changed?)")
     return out
+
+
+def read_path(path: Path, kind: FileKind = DAILY, day: date | None = None) -> list[Quote]:
+    """A session's file's quotes, from the file (its guards: _read); Refused or SourceError in words."""
+    return _read(path, kind, day, Path(path).name)
+
+
+def read_file(data: bytes, day: date | None = None) -> list[Quote]:
+    """A session's file's quotes, from the zip's bytes (the same guards as read_path)."""
+    try:
+        return _read(io.BytesIO(data), DAILY, day, "the file")
+    except Refused as e:
+        raise SourceError(200, e.words) from None
 
 
 def listing_type(q: Quote) -> str:
@@ -295,8 +340,9 @@ class YearIndex:
         value = self.meta("last")
         return _date(int(value)) if value else None
 
-    def build(self) -> None:
-        """One pass over the zip into a new index (the old one replaced only when the new is complete)."""
+    def build(self, kind: FileKind = YEARLY, year: int | None = None) -> None:
+        """One pass over the zip into a new index (the old one replaced only when the new is complete), through the
+        zip's guards (manual.open_archive, capped reads); with `year`, every record of that year."""
         tmp = self.path.with_name(self.path.name + ".tmp")
         tmp.unlink(missing_ok=True)
         con = sqlite3.connect(tmp)
@@ -306,8 +352,9 @@ class YearIndex:
             latest: dict[str, Quote] = {}
             batch: list[tuple] = []
             n, last = 0, None
-            with zipfile.ZipFile(self.zip) as z, z.open(_member(z)) as f:
-                for q in quotes_in(f):
+            z, info = manual.open_archive(self.zip, kind)
+            with z, manual.capped(z.open(info), kind.max_unpacked) as f:
+                for q in quotes_in(manual.records(f), year=year, name=self.zip.name):
                     n += 1
                     b = q.bar
                     batch.append((q.code, _num(q.day), b["o"], b["h"], b["l"], b["c"], b["vw"], b["v"], b["n"]))
@@ -344,6 +391,12 @@ class YearIndex:
         return [{"t": day_ms(_date(day)), "o": o, "h": h, "l": l, "c": c, "v": v, "vw": vw, "n": n}
                 for day, o, h, l, c, vw, v, n in rows]
 
+    def listings(self) -> list[Quote]:
+        """Every listing in the file, as its latest record names it (no bar)."""
+        rows = self._query("SELECT code, day, bdi, name, especi, isin, currency, factor FROM listings", ())
+        return [Quote(_date(day), code, bdi, name, especi, isin, currency, factor)
+                for code, day, bdi, name, especi, isin, currency, factor in rows]
+
     def listing(self, code: str) -> Quote | None:
         """A listing as its latest record in the file names it (no bar)."""
         rows = self._query("SELECT day, bdi, name, especi, isin, currency, factor FROM listings WHERE code = ?", (code,))
@@ -354,27 +407,29 @@ class YearIndex:
 
 
 class B3Source(Archive):
-    """B3's cash-market day bars from its COTAHIST files: the recent days from the daily files (one
-    request serves every listing's day, read once a run), the history from the yearly files kept in
-    the plugin's folder (`folder`, sources/b3/ in the data folder: one request a year, its index
-    beside it), the last `years` calendar years of them. Not an archive: each session's file comes
-    the same evening. Without a folder (a database in memory) the daily files serve every day."""
+    """B3's cash-market day bars from the COTAHIST files the person imported into the plugin's folder (`folder`,
+    sources/b3/ in the data folder): the recent days from the daily files in daily/, the history from the yearly files
+    beside it (each indexed once), the last `years` calendar years of them. Nothing is downloaded: its client is the
+    library's ManualClient, which refuses every request. Without a folder (a database in memory) it holds nothing.
+    It says which days it can answer (`held_spans`, read by the collector, which asks nothing else), and whether a
+    file landed after a moment (`held_since`). A weekday it holds no file for is NotHeld (B3's calendar's holidays
+    aside): the symbol waits for it, no failure."""
 
     name = "b3"
     assets = ("stock",)
     archival = False
 
-    def __init__(self, client: PublicClient, folder: Path | None = None, years: int = 2, today: date | None = None,
+    def __init__(self, client, folder: Path | None = None, years: int = 2, today: date | None = None,
                  is_session: Callable[[date], bool | None] | None = None):
         super().__init__(client)
         self.folder = folder
         self.years = max(1, years)
         self.today = today
         self.is_session = is_session or b3_session  # B3's calendar: whether a day had a session (None: unknown)
-        self._days: dict[date, dict[str, Quote] | None] = {}  # a session's quotes by code; None: no file
+        self._days: dict[date, dict[str, Quote] | None] = {}  # a session's quotes by code; None: no file held
         self._years: dict[int, YearIndex | None] = {}  # the yearly files' indexes; None: no file for the year
-        self._fetched: set[int] = set()  # yearly files downloaded this run (once a run each)
         self._recent_quotes: dict[str, Quote] | None = None
+        self._spans: list[tuple[int, int]] | None = None
 
     def _today(self) -> date:
         return self.today or datetime.now(ET).date()
@@ -392,142 +447,156 @@ class B3Source(Archive):
     def exchanges(self) -> list[Exchange]:
         return [B3]
 
+    # -- the files held ----------------------------------------------------------------------------
+
+    def _daily_folder(self) -> Path | None:
+        return self.folder / "daily" if self.folder is not None else None
+
+    def held_days(self) -> list[date]:
+        """The sessions whose daily file is held (canonical names only), oldest first."""
+        return held_days(self.folder)
+
+    def held_years(self) -> list[int]:
+        return held_years(self.folder)
+
+    def _held_paths(self) -> list[Path]:
+        out: list[Path] = []
+        if self.folder is None:
+            return out
+        out += [self.folder / yearly_name(y) for y in self.held_years()]
+        out += [self.folder / "daily" / daily_name(d) for d in self.held_days()]
+        return out
+
+    def held_spans(self, timespan: str) -> list[tuple[int, int]]:
+        """The days it can answer, as [lo, hi) ms runs (plugin API 2.5, DataSource.held_spans): each held daily file's
+        session and each held, readable yearly file's January 1 to its last session, merged across weekends and the
+        days B3's calendar calls no session (manual.day_runs). Read once a run."""
+        if timespan != "day" or self.folder is None:
+            return []
+        if self._spans is None:
+            spans = []
+            for year in self.held_years():
+                try:
+                    index = self._year(year, date(year, 12, 31))
+                    last = index.last() if index is not None else None
+                except SourceError:
+                    continue  # a year that cannot be read is not held (its page says so)
+                if last is not None:
+                    spans.append((date(year, 1, 1), last))
+            self._spans = manual.runs_ms(manual.day_runs(self.held_days(), spans, self.is_session), day_ms)
+        return list(self._spans)
+
+    def held_since(self, when) -> bool:
+        """Whether a file held landed after `when` (a symbol's last sync): an import makes it due at once."""
+        if when is None:
+            return False
+        t = when.timestamp() if isinstance(when, datetime) else float(when)
+        for p in self._held_paths():
+            try:
+                if p.stat().st_mtime > t:
+                    return True
+            except OSError:
+                continue
+        return False
+
     # -- the daily files ---------------------------------------------------------------------------
 
     def _day(self, d: date) -> dict[str, Quote] | None:
-        """A session's quotes by code from its daily file, read once a run (DAY_CACHE of them kept);
-        None when B3 has no file for the day (a 404), remembered too."""
+        """A session's quotes by code from its daily file in daily/, read once a run (DAY_CACHE of them kept);
+        None when it is not held. A held file that cannot be read is an error in words (never deleted: import it
+        again)."""
         if d in self._days:
             return self._days[d]
-        name = f"COTAHIST_D{d:%d%m%Y}.ZIP"
-        try:
-            data, _ = self.client.get_bytes(f"/{name}")
-        except SourceError as e:
-            if e.status != 404:
-                raise
+        name = daily_name(d)
+        path = self._daily_folder() / name if self.folder is not None else None
+        if path is None or not path.is_file():
             quotes = None
-            NOTES.keep(API_NAME, {"Last daily file asked": f"{name}: none (404)"})
         else:
-            quotes = {q.code: q for q in read_file(data)}
-            NOTES.keep(API_NAME, {"Last daily file asked": f"{name}: {len(quotes):,} listings kept"})
+            try:
+                quotes = {q.code: q for q in read_path(path, DAILY, d)}
+            except Refused as e:
+                raise SourceError(0, f"{name} in B3's folder cannot be read ({e.words}): import it again") from None
+            except (SourceError, zipfile.BadZipFile, OSError) as e:
+                raise SourceError(0, f"{name} in B3's folder cannot be read ({e}): import it again") from None
+            NOTES.keep(API_NAME, {"Last daily file read": f"{name}: {len(quotes):,} listings kept"})
         while len(self._days) >= DAY_CACHE:
             del self._days[next(iter(self._days))]
         self._days[d] = quotes
         return quotes
 
     def _quotes_on(self, d: date) -> dict[str, Quote]:
-        """A session's quotes. A weekday without a file is a day without a session (a holiday: no
-        bars, nothing to ask again) unless B3's calendar says there was one, or cannot say and the day
-        is today or the latest weekday before it (the one asked for the morning after): then the file
-        is not out yet, and the day is asked again next run (LATE_DAYS at most)."""
+        """A session's quotes. A weekday without a file held is a day without a session when B3's calendar says so
+        (a holiday: no bars); otherwise its file is not here yet (NotHeld: the symbol waits for it)."""
         quotes = self._day(d)
         if quotes is not None:
             return quotes
-        today = self._today()
-        session = self.is_session(d)
-        if session is None:
-            session = d >= latest_weekday(today - timedelta(days=1))
-        if session and (today - d).days <= LATE_DAYS:
-            raise SourceError(404, f"B3's file for the session of {d} is not out yet (it comes that evening); asked again next run")
-        return {}
+        if self.is_session(d) is False:
+            return {}
+        raise NotHeld(self.name, daily_name(d))
 
     def _recent(self) -> dict[str, Quote]:
-        """Every listing's latest quote over the last LISTING_SESSIONS sessions with a file (today's
-        when it is read already, then the weekdays before; one without a file is passed): a paper
-        that trades some days only is still listed, and named."""
+        """Every listing's latest quote in the newest LISTING_SESSIONS daily files held (a paper that trades some
+        days only is still listed, and named); with none held, the newest yearly file's listings. Empty when
+        nothing is held (never an error: the directory is then left as it is)."""
         if self._recent_quotes is not None:
             return self._recent_quotes
-        today = self._today()
-        d = today if self._days.get(today) else latest_weekday(today - timedelta(days=1))
         out: dict[str, Quote] = {}
         found = 0
-        for _ in range(LISTING_SESSIONS + 5):
-            quotes = self._day(d)
+        for d in reversed(self.held_days()):
+            try:
+                quotes = self._day(d)
+            except SourceError:
+                continue
             if quotes:
                 found += 1
                 for code, q in quotes.items():
                     out.setdefault(code, q)  # newest first: the first seen is the latest
                 if found == LISTING_SESSIONS:
                     break
-            d = latest_weekday(d - timedelta(days=1))
         if not out:
-            raise SourceError(404, f"no daily file of B3 in the last {LISTING_SESSIONS + 5} weekdays")
+            for year in reversed(self.held_years()):
+                index = self._index_here(year)
+                if index is None:
+                    continue
+                try:
+                    out = {q.code: q for q in index.listings()}
+                except SourceError:
+                    continue
+                if out:
+                    break
         self._recent_quotes = out
         return out
 
     # -- the yearly files --------------------------------------------------------------------------
 
     def _zip(self, year: int) -> Path:
-        return self.folder / f"COTAHIST_A{year}.ZIP"
+        return self.folder / yearly_name(year)
 
-    def _build(self, index: YearIndex) -> None:
+    def _build(self, index: YearIndex, year: int | None = None) -> None:
+        """A held year's index built; a file that cannot be read is an error in words, and is kept (it is a copy of
+        the file you gave: import it again to replace it)."""
         try:
-            index.build()
-        except zipfile.BadZipFile as e:
-            index.zip.unlink(missing_ok=True)
-            raise SourceError(200, f"{index.zip.name} is not a zip ({e}); removed") from e
-        except SourceError:
-            index.zip.unlink(missing_ok=True)
-            raise
-
-    def _fetch(self, year: int) -> YearIndex | None:
-        """The yearly file downloaded into the folder and indexed; None when B3 has none for the year
-        (a 404: a year just begun), the index here before kept then."""
-        try:
-            data, _ = self.client.get_bytes(f"/COTAHIST_A{year}.ZIP")
-        except SourceError as e:
-            if e.status == 404:
-                return self._years.get(year)
-            raise
-        self.folder.mkdir(parents=True, exist_ok=True)
-        path = self._zip(year)
-        # The new year is built beside the old (COTAHIST_A2026.part.ZIP and its .part.db) and replaces it only once
-        # built and checked: a refresh that fails keeps the good year here (the review of 2026-11-21, item 26: the
-        # old index was deleted and the zip replaced first, so a bad download lost the year and broke the run).
-        new = YearIndex(path.with_name(f"{path.stem}.part{path.suffix}"))
-        index = YearIndex(path)
-        try:
-            new.zip.write_bytes(data)
-            size = len(data)
-            del data
-            self._build(new)
-            last = new.last()
-            if last is None or last.year != year:
-                raise SourceError(200, f"{path.name}'s last session is {last or 'none'}, not in {year}: not kept")
-            os.replace(new.zip, path)
-            os.replace(new.path, index.path)  # (between the two, the old index no longer fresh: built again)
-        except BaseException:
-            new.zip.unlink(missing_ok=True)
-            new.path.unlink(missing_ok=True)
-            raise
-        NOTES.keep(API_NAME, {"Last yearly file downloaded": f"{path.name}: {size / 1e6:,.1f} MB, to "
-                                                             f"{last.isoformat() if last else 'no session'}"})
-        return index
+            index.build(YEARLY, year)
+        except Refused as e:
+            raise SourceError(0, f"{index.zip.name} in B3's folder cannot be read ({e.words}): import it again") from None
+        except (SourceError, zipfile.BadZipFile, OSError, sqlite3.Error) as e:
+            raise SourceError(0, f"{index.zip.name} in B3's folder cannot be read ({e}): import it again") from None
 
     def _year(self, year: int, upto: date) -> YearIndex | None:
-        """The year's index, its file downloaded when it is not in the folder, or again when more than
-        REFRESH_GAP weekdays past its last session are asked for (`upto`; fewer come from the daily
-        files, a request each): once a run. None without a folder, and for a year B3 has no file for."""
+        """The year's index, when its file is held (built when the file changed); None without a folder, and for
+        a year whose file is not held. Nothing is downloaded."""
         if self.folder is None:
             return None
         if year not in self._years:
             path = self._zip(year)
             index = YearIndex(path) if path.exists() else None
             if index is not None and not index.fresh():
-                self._build(index)
+                self._build(index, year)
             self._years[year] = index
-        index = self._years[year]
-        if year in self._fetched:
-            return index
-        last = index.last() if index is not None else None
-        if index is not None and (last is None or weekdays_after(last, upto) <= REFRESH_GAP):
-            return index
-        self._fetched.add(year)
-        self._years[year] = self._fetch(year)
         return self._years[year]
 
     def _index_here(self, year: int) -> YearIndex | None:
-        """A year's index when it is in the folder already (nothing downloaded)."""
+        """A year's index when it is in the folder already and fresh (nothing built)."""
         if self.folder is None:
             return None
         index = self._years.get(year)
@@ -563,7 +632,7 @@ class B3Source(Archive):
         yield bars[:limit] if limit else bars
 
     def listings(self, exchange: str) -> list[dict]:
-        """Every listing in the last LISTING_SESSIONS sessions' files, under its stored name
+        """Every listing in the newest LISTING_SESSIONS session files held (else the newest year's), under its stored name
         (PETR4.SA), named as B3 names it (PETROBRAS PN N2), typed (listing_type)."""
         if exchange.strip().upper() != MIC:
             raise NotImplementedError(f"b3 lists B3's listings only ({MIC})")
@@ -585,6 +654,8 @@ class B3Source(Archive):
                 if q is not None:
                     break
         if q is None:
+            if not self.held_days() and not self.held_years():
+                raise NotHeld(self.name, daily_name(latest_weekday(self._today() - timedelta(days=1))))
             raise SourceError(404, f"B3: {code} is in none of the last {LISTING_SESSIONS} sessions' files"
                                    + (" nor in the yearly files here" if self.folder is not None else ""))
         kind = listing_type(q)
@@ -599,3 +670,141 @@ def _date_of(x) -> date:
     if isinstance(x, datetime):
         return (x if x.tzinfo else x.replace(tzinfo=ET)).astimezone(ET).date()
     return x
+
+
+# -- what is held, what is wanted, and a file's checks (plugin API 2.5) -----------------------------------------------
+
+def held_days(folder: Path | None) -> list[date]:
+    """The sessions whose daily file is in daily/ under its own name, oldest first."""
+    if folder is None:
+        return []
+    out = []
+    try:
+        with os.scandir(folder / "daily") as it:
+            for e in it:
+                m = DAILY_RE.fullmatch(e.name)
+                if m and e.is_file(follow_symlinks=False):
+                    try:
+                        out.append(date(int(m.group(3)), int(m.group(2)), int(m.group(1))))
+                    except ValueError:
+                        continue
+    except OSError:
+        return []
+    return sorted(out)
+
+
+def held_years(folder: Path | None) -> list[int]:
+    """The years whose yearly file is in the folder under its own name, oldest first."""
+    if folder is None:
+        return []
+    try:
+        with os.scandir(folder) as it:
+            return sorted(int(m.group(1)) for e in it if (m := YEARLY_RE.fullmatch(e.name))
+                          and e.is_file(follow_symlinks=False))
+    except OSError:
+        return []
+
+
+def _short(d: date) -> str:
+    return f"{d:%a %b} {d.day}"
+
+
+def wanted_files(folder: Path | None, years: int, today: date, held: list, stored_through: date | None,
+                 is_session: Callable[[date], bool | None] = b3_session) -> list[Wanted]:
+    """The files B3 wants and does not hold, newest first: this year's sessions after the newest day held or stored
+    (the year's file first when more than REFRESH_GAP of them are missing: one file for them all), at most
+    DAILY_WANTED of them; then each year kept before this one whose yearly file is not held."""
+    by_kind: dict[str, dict[str, object]] = {"daily": {}, "yearly": {}}
+    for h in held:
+        by_kind.setdefault(h.kind, {})[h.name] = h
+    out: list[Wanted] = []
+    newest = latest_weekday(today - timedelta(days=1))  # the newest session whose file is out
+    jan1 = date(today.year, 1, 1)
+    ends = [h.last for h in held if h.kind == "daily" and h.last >= jan1]
+    if folder is not None and yearly_name(today.year) in by_kind["yearly"]:
+        index = YearIndex(folder / yearly_name(today.year))
+        try:
+            last = index.last() if index.fresh() else None
+        except SourceError:
+            last = None
+        if last is not None:
+            ends.append(last)
+    if stored_through is not None and stored_through >= jan1:
+        ends.append(stored_through)
+    covered = max(ends) if ends else jan1 - timedelta(days=1)
+    held_daily = {h.first for h in held if h.kind == "daily"}
+    missing = [d for d in weekdays(max(covered + timedelta(days=1), jan1), newest)
+               if d not in held_daily and is_session(d) is not False]
+    if len(missing) > REFRESH_GAP:
+        out.append(Wanted("yearly", yearly_name(today.year), YEARLY.url.format(yyyy=today.year), jan1,
+                          min(newest, date(today.year, 12, 31)),
+                          f"{len(missing)} sessions of {today.year} are not here: one file for them all (60 to 90 MB, "
+                          "renewed by B3 each evening)"))
+    for d in sorted(missing, reverse=True)[:DAILY_WANTED]:
+        unsure = is_session(d) is None
+        out.append(Wanted("daily", daily_name(d), DAILY.url.format(dd=f"{d:%d}", mm=f"{d:%m}", yyyy=f"{d:%Y}"), d, d,
+                          f"the session of {_short(d)}" + ("; B3's calendar cannot say whether this was a session; "
+                                                            "a day without one has no file" if unsure else "")))
+    floor = first_day(years, today).year
+    for year in range(today.year - 1, floor - 1, -1):
+        if yearly_name(year) not in by_kind["yearly"]:
+            out.append(Wanted("yearly", yearly_name(year), YEARLY.url.format(yyyy=year), date(year, 1, 1),
+                              date(year, 12, 31), f"the history kept (B3_HISTORY_YEARS = {years} reaches back to "
+                                                  f"{floor})"))
+    return out
+
+
+def check(staged: Path, kind: FileKind, fields, folder: Path | None, years: int, today: date) -> Checked:
+    """A file the person gave, copied in beside where it lands (`staged`), checked as B3's downloads always were
+    before anything is kept: the zip's guards, the header (COTAHIST, its year), the trailer's count, every record of
+    the file's own session (a daily file) or year (a yearly one, indexed now beside the copy), at least one cash-
+    market quote; a day before the history kept or not come yet refused, and a year's file older than the one held.
+    Refused in words on any failure."""
+    floor = first_day(years, today)
+    if kind.name == "daily":
+        span = kind.span(fields)
+        if span is None:
+            raise Refused("not a real session's name", 422)
+        day = span[0]
+        if day < floor:
+            raise Refused(f"the session of {day} is before the history kept (from {floor}): raise B3_HISTORY_YEARS "
+                          "to keep it", 422)
+        if day > today:
+            raise Refused(f"the session of {day} has not come yet", 422)
+        try:
+            quotes = read_path(staged, kind, day)
+        except SourceError as e:
+            raise Refused(e.message, 422) from None
+        n = len(quotes)
+        return Checked(day, day, n, n, f"{n:,} cash-market quotes of the session of {day}")
+    if kind.name != "yearly":
+        raise Refused(f"B3 takes no {kind.name} file", 422)
+    year = int(fields["yyyy"])
+    if not floor.year <= year <= today.year:
+        raise Refused(f"{year} is outside the history kept ({floor.year} to {today.year}): raise B3_HISTORY_YEARS to "
+                      "keep it" if year < floor.year else f"{year} has not come yet", 422)
+    index = YearIndex(staged)
+    try:
+        index.build(kind, year)
+        last = index.last()
+        quotes = int(index.meta("quotes") or 0)
+    except SourceError as e:
+        index.path.unlink(missing_ok=True)
+        raise Refused(e.message, 422) from None
+    except BaseException:
+        index.path.unlink(missing_ok=True)
+        raise
+    if last is None or last.year != year:
+        index.path.unlink(missing_ok=True)
+        raise Refused(f"its last session is {last or 'none'}, not in {year}: not that year's file", 422)
+    if folder is not None:
+        held_ = YearIndex(folder / yearly_name(year))
+        try:
+            was = held_.last() if held_.fresh() else None
+        except SourceError:
+            was = None
+        if was is not None and last < was:
+            index.path.unlink(missing_ok=True)
+            raise Refused(f"older than the {yearly_name(year)} held (to {was}): not imported", 409)
+    return Checked(date(year, 1, 1), last, quotes, quotes, f"{quotes:,} cash-market quotes of {year}, to {last}",
+                   extras=((index.path, f"COTAHIST_A{year}.db"),))

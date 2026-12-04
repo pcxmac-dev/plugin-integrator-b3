@@ -12,6 +12,15 @@ a listing PETR4.SA comes to it and to no US feed; the databases a plugin's own c
 `databases`; its publication delay, `delays`) and nothing of the app outside it; its version is
 this distribution's (pyproject.toml), so the instance's is left empty.
 
+Plugin API 2.5 (liminal-libs 1.114.0; the user, 2026-12-03: "in the case where downloading automatically is forbidden,
+allow for the plugin tab, to either download them manually, or to proxy to a browser to allow manually downloading, and
+then searching the computer for the recent download"): B3's terms forbid automated collection ("vedada a coleta
+automatizada"), so since 0.4.0 nothing is downloaded automatically, ever. The plugin declares it (`manual`, the library's
+ManualDownloads, with the terms' links), its source holds the library's ManualClient (every request refused before
+anything is sent), and its page lists the files it wants as links the person opens in their own browser, finds them in
+their download folders, and imports them: each copied into sources/b3/ (a session's into sources/b3/daily/) once its
+checks passed (`check_file`). Its run reads only what was imported; existing files there are still read.
+
 Plugin API 2.2 (liminal-libs 1.49.0; the user, 2026-11-11: "each plugin should reflect the the API its attached to, and
 present links that provide documentation"): `apis`, what it talks to (apis.py: the COTAHIST files with B3's pages that
 publish and describe them, their layout, every part of the series and the files it downloads among the rest), and
@@ -20,32 +29,38 @@ publish and describe them, their layout, every part of the series and the files 
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 
 from liminal_libs.config import Tier
 from liminal_libs.freshness import Delay
 from liminal_libs.layout import locate
-from liminal_libs.sources.http import PublicClient
-from liminal_libs.sources.registry import Database, FeedPlugin, limiter, machine_caps
+from liminal_libs.sources.apis import Link
+from liminal_libs.sources.manual import ManualClient, ManualDownloads
+from liminal_libs.sources.registry import Database, FeedPlugin, IntegratorPlugin
 
-from .apis import APIS
+from .apis import APIS, FILES_PAGE, TERMS, TERMS_EN
 from .apis import NAME as API_NAME
-from .client import START, B3Session, B3Source, first_day
+from .client import BASE_URL, DAILY, ET, START, YEARLY, B3Source, check, first_day, wanted_files
 from .facts import NOTES
 
 NAME = "b3"
-BASE_URL = "https://bvmf.bmfbovespa.com.br/InstDados/SerHist"  # the files' folder (checked 2026-11-02; client.py)
-# its plan and caps: a public file server with no published limits, one request a file (a session's
-# file serves every listing's day, a year's file a year of them)
+# its plan and caps, kept as the scheme's cost model: a file serves every listing's day (a session's) or a year of
+# them; since 0.4.0 they limit nothing (nothing is downloaded automatically)
 TIER = Tier(NAME, requests_per_minute=10, history_years=None, history_start=START)
 PER_RUN, PER_DAY = 100, 400
 RATE = (10, 60.0)
 YEARS_VAR = "B3_HISTORY_YEARS"  # the yearly files fetched: the current year's and this many minus one before it
 YEARS_DEFAULT = 2
-# the yearly files as downloaded, and an index of each one's cash-market quotes beside it (API 1.8)
-FILES = Database("sources/b3/", "the yearly COTAHIST files as downloaded (COTAHIST_A<year>.ZIP, B3_HISTORY_YEARS "
-                                "of them, 60 to 90 MB each) and an index of each one's cash-market quotes beside "
-                                "it (COTAHIST_A<year>.db, SQLite)", engine="files")
+# the files the person imported, and an index of each year's cash-market quotes beside it (API 1.8)
+FILES = Database("sources/b3/", "the COTAHIST files you imported (yearly COTAHIST_A<year>.ZIP, each with its index "
+                                "COTAHIST_A<year>.db; daily COTAHIST_D<date>.ZIP in daily/)", engine="files")
+REASON = ("B3's terms forbid automated collection (\"vedada a coleta automatizada\") and allow its data for personal "
+          "use only")
+# plugin API 2.5: nothing is downloaded automatically; the person downloads the files in their browser and imports them
+MANUAL = ManualDownloads(reason=REASON,
+                         terms=(Link("Termos de uso", TERMS, "terms"), Link("Terms of use", TERMS_EN, "terms")),
+                         page=Link("Séries históricas: the files to download", FILES_PAGE, "docs"), where=FILES.where,
+                         kinds=(DAILY, YEARLY))
 
 
 def history_years(settings) -> int:
@@ -65,18 +80,19 @@ class B3Plugin(FeedPlugin):
     methods (`view`: its plan with the floor the years kept set; `build`: its source on B3's file host;
     `rate` and `markets`; `api_facts`), the rest the contract's defaults."""
 
-    api = "2.2"  # the contract it needs (the class contract: exchanges, databases, delays; 2.2: apis); its version: the distribution's
+    api = "2.5"  # the contract it needs (exchanges, databases, delays; 2.2: apis; 2.5: manual); its version: the distribution's
     name = NAME
     title = "B3"
     assets = frozenset({"stock"})
     order = 110
     about = ("daily bars of every B3 listing (Brazil) from the exchange's public COTAHIST files, the last "
-             "B3_HISTORY_YEARS years (no key)")
+             "B3_HISTORY_YEARS years (manual downloads: you download its files, it reads them)")
     kind = "exchange"
     archival = False
     tier = TIER
     per_run, per_day = PER_RUN, PER_DAY
-    limits = "none published (a public file server: a session's file about 600 KB, a year's 60 to 90 MB)"
+    limits = ("none asked: manual downloads only (B3's terms forbid automated collection); its files come from your "
+              "downloads")
     exchanges = frozenset({"BVMF"})  # B3's listings, stored as PETR4.SA (the library's notation), and no other
     options = (YEARS_VAR,)
     plan_choices = {YEARS_VAR: ("2", "1", "3", "5", "10")}  # its choices: the Plugins view offers it
@@ -89,6 +105,10 @@ class B3Plugin(FeedPlugin):
     delays = {NAME: {"stock": Delay("eod")}}
     # what it attaches to (plugin API 2.2): the COTAHIST files, with B3's pages and their layout (apis.py)
     apis = APIS
+    # plugin API 2.5: B3's terms forbid automated collection, so nothing is downloaded automatically (MANUAL)
+    manual = MANUAL
+    # what it needs of the machine: nothing of the internet (it fetches nothing: your browser does)
+    NEEDS = (*getattr(IntegratorPlugin, "NEEDS", ()),)
 
     def view(self, base):
         """The feed's plan: its fixed tier with the history reaching back to January 1 of the earliest
@@ -104,19 +124,26 @@ class B3Plugin(FeedPlugin):
         return {"stock": self.name}
 
     def build(self, settings, request_budget):
-        """The feed's source: the public client on B3's file host (its window and day cap held for the
-        machine: the server's limits are per address; a certificate chain that fails is an error at
-        once, B3Session), the plugin's folder in the data folder for the yearly files (none for a
-        database in memory: the daily files alone then), and the years kept."""
-        client = PublicClient(BASE_URL, rate_limiter=limiter(self.name, settings), request_budget=request_budget,
-                              session=B3Session())
-        folder = locate(FILES.where, settings.db_path)
-        NOTES.note(API_NAME, client)  # held weakly: api_facts reads what it learned
-        return B3Source(machine_caps(client, self.name, settings), folder=folder, years=history_years(settings))
+        """The feed's source on the files imported into the plugin's folder in the data folder (none for a database
+        in memory: nothing held then), the years kept, and the library's ManualClient, which refuses every request
+        before anything is sent (B3's terms forbid automated collection)."""
+        client = ManualClient(self.name, MANUAL.reason)
+        NOTES.note(API_NAME, client)  # held weakly: api_facts reads what it learned (no request, ever)
+        return B3Source(client, folder=locate(FILES.where, settings.db_path), years=history_years(settings))
+
+    def wanted(self, settings, held, today, stored_through):
+        """The files it wants and does not hold, newest first (client.wanted_files): plugin API 2.5, for its page."""
+        return wanted_files(locate(FILES.where, settings.db_path), history_years(settings), today, held, stored_through)
+
+    def check_file(self, staged, kind, fields, settings):
+        """A file you gave checked as its downloads always were (client.check), before it is kept: plugin API 2.5."""
+        return check(staged, kind, fields, locate(FILES.where, settings.db_path), history_years(settings),
+                     datetime.now(ET).date())
 
     def api_facts(self):
-        """What its client learned of B3's files while it ran (the requests made, the last answer's clock, the last
-        file's change, the last files read), from what this process already holds: nothing is asked (facts.py)."""
+        """What its source learned of B3's files while it ran (the files read), from what this process already holds:
+        nothing is asked (facts.py); and that it downloads nothing (manual downloads only)."""
+        NOTES.keep(API_NAME, {"Downloads": "manual only (B3's terms forbid automated collection)"})
         return NOTES.facts(a.name for a in self.apis)
 
 

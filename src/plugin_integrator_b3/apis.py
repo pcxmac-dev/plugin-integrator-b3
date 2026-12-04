@@ -2,7 +2,9 @@
 with the pages that publish and describe them and their layout. Every address below was read on B3's own pages on
 2026-11-11: the historical quotes pages (Portuguese and English), the page of the files to download (yearly 1986 on,
 monthly for the last twelve months, daily for the current year), the layout document (revision 02, 2020-10-05: the
-record types and the code tables), the series' prices on CD-ROM and B3's terms of use. Nothing is asked to show it."""
+record types and the code tables), the series' prices on CD-ROM and B3's terms of use. Nothing is asked to show it.
+Since 0.4.0 (plugin API 2.5) the plugin makes none of the calls below: B3's terms forbid automated collection, so the
+person opens each file's address in their own browser from the plugin's page, and imports what it downloaded."""
 from __future__ import annotations
 
 from liminal_libs.sources.apis import Api, Area, Call, Link
@@ -45,7 +47,8 @@ COTAHIST = Api(
     limits=("none published (a public file server: a session's file about 600 KB, a year's 60 to 90 MB; asked at 10 "
             "a minute, 100 a run, 400 a day here). The Portuguese page forbids automated collection of what it offers "
             "(\"vedada a coleta automatizada\"), and B3's terms of use allow the site's data for personal use only, "
-            "anything else by B3's prior written consent"),
+            "anything else by B3's prior written consent; here nothing is downloaded automatically: you download the "
+            "files"),
     costs=("the files cost nothing; B3 also sends the series on CD-ROM by post for a fee (the whole base R$ 100, a "
            "year R$ 50, a month R$ 25, a day R$ 10)"),
     links=(
@@ -61,13 +64,13 @@ COTAHIST = Api(
     areas=(
         Area(YEARLY, "COTAHIST_A{YYYY}.ZIP: every session of a year, 1986 to the current one (the current year's "
                      "accumulates to its last session), 60 to 90 MB zipped", FILES_PAGE,
-             covered="the history: the last B3_HISTORY_YEARS years (default 2), downloaded into sources/b3/ and "
-                     "indexed (SQLite) beside each; fetched again when its last session is 20 weekdays behind"),
+             covered="the history: B3_HISTORY_YEARS years (default 2), imported by you into sources/b3/ and indexed "
+                     "(SQLite) beside each"),
         Area(MONTHLY, "COTAHIST_M{MMYYYY}.ZIP: every session of a month, the last twelve months", FILES_PAGE),
         Area(DAILY, "COTAHIST_D{DDMMYYYY}.ZIP: one session, every paper's day, for the sessions of the current year; "
                     "out the evening of the session", FILES_PAGE,
-             covered="the recent sessions, one request a session for every listing's day; the directory and records "
-                     "from the last five sessions' files"),
+             covered="the recent sessions, imported by you into sources/b3/daily/; the directory and records from the "
+                     "last five held"),
         Area(FRAME, "type 00, the file's name, origin and date; type 99, the count of its records", LAYOUT,
              covered="checked: a file begins with its header, and the trailer's count matches the records read (a "
                      "file cut short is an error, never a short history)"),
@@ -85,10 +88,9 @@ COTAHIST = Api(
     ),
     calls=(
         Call("GET /COTAHIST_D{DDMMYYYY}.ZIP", "a session's file: every paper's day (a 404 for a day without a session, "
-             "or one not out yet)", DAILY, used="the recent days of every listing, a request a session; the directory",
-             docs=FILES_PAGE),
-        Call("GET /COTAHIST_A{YYYY}.ZIP", "a year's file, every session of it", YEARLY,
-             used="the history, kept in the data folder with its index (once a run at most)", docs=FILES_PAGE),
+             "or one not out yet; opened in your browser from its page)", DAILY, docs=FILES_PAGE),
+        Call("GET /COTAHIST_A{YYYY}.ZIP", "a year's file, every session of it (opened in your browser from its page)",
+             YEARLY, docs=FILES_PAGE),
         Call("GET /COTAHIST_M{MMYYYY}.ZIP", "a month's file, every session of it (the last twelve months)", MONTHLY,
              docs=FILES_PAGE),
     ),

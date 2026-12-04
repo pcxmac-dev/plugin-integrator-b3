@@ -1,5 +1,6 @@
 """Fakes and guards copied from liminal's tests/conftest.py: tests never read the user's real keys
-or limits, and never send a request (a FakeSession answers, with the bytes of a zip here)."""
+or limits, and never send a request (since 0.4.0 the plugin sends none: its files are placed in tmp
+folders; the FakeSession is kept for a test that would want one)."""
 from __future__ import annotations
 
 import pytest

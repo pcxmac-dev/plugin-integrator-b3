@@ -1,7 +1,8 @@
 """The B3 plugin, run against the library installed beside it: its COTAHIST files read (daily and
-yearly, built here as B3 writes them: 245-character records in a zip), the days they serve, the
-listings and records, the refusals and the server's answers, and the app loading it from this
-package with its own version and its facts."""
+yearly, built here as B3 writes them: 245-character records in a zip) from the plugin's folder, where
+the person imported them (0.4.0, plugin API 2.5: nothing is downloaded automatically, its client refuses
+every request), the days they serve, the listings and records, a held file that cannot be read, and the
+app loading it from this package with its own version and its facts."""
 from __future__ import annotations
 
 import io
@@ -12,25 +13,24 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pytest
-import requests
 
-from liminal_libs import composite, freshness
-from liminal_libs.collector import history_floor
-from liminal_libs.config import load_settings
-from liminal_libs.errors import NotEntitled, RateLimited, SourceError
+from liminal_libs import composite, freshness, needs
+from liminal_libs.collector import history_floor, sync_bars
+from liminal_libs.config import Tier, load_settings
+from liminal_libs.coverage import FeedProfile
+from liminal_libs.errors import ManualOnly, NotEntitled, NotHeld, SourceError
 from liminal_libs.freshness import Delay
 from liminal_libs.sources import feed_profiles, is_archive, markets, provider, rate_window, registry, supports
 from liminal_libs.sources.archive import ET, ms
-from liminal_libs.sources.http import PublicClient, SameHostSession
+from liminal_libs.sources.manual import ManualClient
 from liminal_libs.sources.registry import FeedPlugin
+from liminal_libs.storage import Store
 from liminal_libs.symbols import resolve
 
 import plugin_integrator_b3
-from plugin_integrator_b3 import BASE_URL, PER_DAY, PER_RUN, TIER, history_years
-from plugin_integrator_b3.client import (B3Session, B3Source, YearIndex, b3_code, b3_session, first_day, listing_type,
-                                      read_file, read_quote)
-
-from .conftest import FakeResponse, FakeSession
+from plugin_integrator_b3 import BASE_URL, MANUAL, PER_DAY, PER_RUN, TIER, history_years
+from plugin_integrator_b3.client import (B3Source, YearIndex, b3_code, b3_session, first_day, listing_type, read_file,
+                                      read_quote)
 
 
 def record(code, day="20261030", bdi="02", market="010", name="PETROBRAS", especi="PN      N2", o=5245, h=5366,
@@ -52,9 +52,13 @@ def record(code, day="20261030", bdi="02", market="010", name="PETROBRAS", espec
     return "".join(s)
 
 
-def cotahist(records, generated="20261030", member="COTAHIST_D30102026.TXT", trailer=True, count=None) -> bytes:
-    """A COTAHIST zip: the header, the records, the trailer with their count, CRLF, latin-1."""
-    lines = [f"00COTAHIST.{generated[:4]}BOVESPA {generated}".ljust(245), *records]
+def cotahist(records, generated="20261030", member="COTAHIST_D30102026.TXT", trailer=True, count=None,
+             year: str | None = None) -> bytes:
+    """A COTAHIST zip: the header (naming the file's year: `year`, else the member's, else the day it
+    was made), the records, the trailer with their count, CRLF, latin-1."""
+    year = year or (member[10:14] if member.startswith("COTAHIST_A") else member[14:18] if member.startswith(
+        "COTAHIST_D") else generated[:4])
+    lines = [f"00COTAHIST.{year}BOVESPA {generated}".ljust(245), *records]
     if trailer:
         lines.append((f"99COTAHIST.{generated[:4]}BOVESPA {generated}"
                       + str(len(records) if count is None else count).zfill(11)).ljust(245))
@@ -88,14 +92,19 @@ THURSDAY = [record("PETR4", day="20261029", c=5200, avg=5190), record("VALE3", d
 FINADOS = date(2026, 11, 2)  # a Monday, B3 closed
 
 
-def _source(*answers, folder=None, years=2, today=date(2026, 11, 3), sessions=None):
-    session = FakeSession(list(answers))
-    client = PublicClient("https://x.test/files", session=session, sleep=lambda s: None)
-    return B3Source(client, folder=folder, years=years, today=today, is_session=sessions or (lambda d: None)), session
+def _source(folder=None, years=2, today=date(2026, 11, 3), sessions=None):
+    """B3's source on a folder of files placed as an import leaves them; its client the library's ManualClient (any
+    request at all would be ManualOnly)."""
+    client = ManualClient("b3", MANUAL.reason)
+    return B3Source(client, folder=folder, years=years, today=today, is_session=sessions or (lambda d: None))
 
 
-def _files(session):
-    return [url.rsplit("/", 1)[1] for url, _, _ in session.calls]
+def place(folder: Path, name: str, data: bytes) -> Path:
+    """A file where an import puts it: a year's in the folder, a session's in daily/."""
+    where = folder / "daily" if name.startswith("COTAHIST_D") else folder
+    where.mkdir(parents=True, exist_ok=True)
+    (where / name).write_bytes(data)
+    return where / name
 
 
 def _days(bars):
@@ -139,48 +148,54 @@ def _zip_of(text: bytes) -> bytes:
     return buf.getvalue()
 
 
-def test_recent_days_come_from_the_daily_files_one_request_a_session_for_every_listing():
-    src, session = _source(FakeResponse(200, cotahist(THURSDAY, "20261029", "COTAHIST_D29102026.TXT")),
-                           FakeResponse(200, cotahist(DAY)), FakeResponse(404, b"not found"),
-                           sessions=lambda d: d != FINADOS)
-    bars = next(src.bar_pages("PETR4.SA", date(2026, 10, 29), FINADOS, "day"))
+def test_recent_days_come_from_the_daily_files_held_nothing_asked(tmp_path):
+    folder = tmp_path / "sources" / "b3"
+    place(folder, "COTAHIST_D29102026.ZIP", cotahist(THURSDAY, "20261029", "COTAHIST_D29102026.TXT"))
+    place(folder, "COTAHIST_D30102026.ZIP", cotahist(DAY))
+    src = _source(folder, sessions=lambda d: d != FINADOS)
+    bars = next(src.bar_pages("PETR4.SA", date(2026, 10, 29), FINADOS, "day"))  # Finados bridged by the calendar
     assert [b["c"] for b in bars] == [52.0, 52.71] and _days(bars) == [date(2026, 10, 29), date(2026, 10, 30)]
-    assert _files(session) == ["COTAHIST_D29102026.ZIP", "COTAHIST_D30102026.ZIP", "COTAHIST_D02112026.ZIP"]
-    assert session.calls[0][2]["User-Agent"].startswith("liminal/") and session.calls[0][1] is None
     assert [b["c"] for b in next(src.bar_pages("VALE3.SA", date(2026, 10, 29), FINADOS, "day"))] == [60.0, 62.02]
-    assert len(session.calls) == 3  # the same files serve every listing
     newest = next(src.bar_pages("petr4", date(2026, 10, 29), FINADOS, "day", descending=True, limit=1))
     assert _days(newest) == [date(2026, 10, 30)]
     exact = next(src.bar_pages("PETR4.SA", datetime(2026, 10, 30, tzinfo=ET), datetime(2026, 10, 31, tzinfo=ET), "day"))
-    assert _days(exact) == [date(2026, 10, 30)] and len(session.calls) == 3
+    assert _days(exact) == [date(2026, 10, 30)]
     assert next(src.bar_pages("XXXX3.SA", date(2026, 10, 29), FINADOS, "day")) == []  # not in the files: no bars
     assert src.covers("PETR4.SA") and src.covers("HGLG11") and not src.covers("7203.T") and not src.covers("BRK.B")
-    assert src.folder is None and src.first_day() == date(2025, 1, 1)
+    assert src.first_day() == date(2025, 1, 1) and src.requests_made == 0
+    # a session not held is NotHeld, naming its file: the symbol waits for it
+    with pytest.raises(NotHeld, match="COTAHIST_D28102026.ZIP is not here yet") as e:
+        next(src.bar_pages("PETR4.SA", date(2026, 10, 28), date(2026, 10, 28), "day"))
+    assert e.value.status == 404
+    # its client refuses any request in words, before anything is sent
+    with pytest.raises(ManualOnly, match="nothing is downloaded automatically"):
+        src.client.get_bytes("/COTAHIST_D28102026.ZIP")
+    assert src.client.requests_made == 0
+    # without a folder (a database in memory) nothing is held
+    none = _source(None, sessions=lambda d: True)
+    assert none.held_spans("day") == [] and none.held_days() == [] and none.listings("BVMF") == []
+    with pytest.raises(NotHeld):
+        next(none.bar_pages("PETR4.SA", date(2026, 10, 30), date(2026, 10, 30), "day"))
 
 
-def test_a_missing_daily_file_is_a_holiday_or_a_file_not_out_yet():
-    # B3's calendar cannot say (None): the latest weekday's missing file is not out yet, asked again next run; an
-    # older weekday's a holiday, never asked again
-    src, session = _source(FakeResponse(404, b""), FakeResponse(404, b""))
-    with pytest.raises(SourceError, match="not out yet"):
-        next(src.bar_pages("PETR4.SA", FINADOS, FINADOS, "day"))  # Monday, the latest weekday before Tuesday the 3rd
-    assert next(src.bar_pages("PETR4.SA", date(2026, 10, 30), date(2026, 10, 30), "day")) == []
-    assert len(session.calls) == 2
-    with pytest.raises(SourceError, match="not out yet"):  # remembered: not asked again this run
-        next(src.bar_pages("PETR4.SA", FINADOS, FINADOS, "day"))
-    assert len(session.calls) == 2
-    # with the calendar: a holiday's missing file is a day without bars, a session's is not out yet (for a week)
-    src, session = _source(FakeResponse(404, b""), FakeResponse(404, b""), FakeResponse(404, b""),
-                           sessions=lambda d: d != FINADOS)
-    assert next(src.bar_pages("PETR4.SA", FINADOS, FINADOS, "day")) == []
-    with pytest.raises(SourceError, match="not out yet"):
-        next(src.bar_pages("PETR4.SA", date(2026, 10, 30), date(2026, 10, 30), "day"))  # four days ago
-    assert next(src.bar_pages("PETR4.SA", date(2026, 10, 20), date(2026, 10, 20), "day")) == []  # two weeks: given up
-    assert next(src.bar_pages("PETR4.SA", date(2026, 11, 4), date(2026, 11, 6), "day")) == []  # the future: nothing asked
-    assert len(session.calls) == 3
+def test_a_collector_run_asks_only_the_days_held(tmp_path):
+    folder = tmp_path / "sources" / "b3"
+    place(folder, "COTAHIST_D29102026.ZIP", cotahist(THURSDAY, "20261029", "COTAHIST_D29102026.TXT"))
+    place(folder, "COTAHIST_D30102026.ZIP", cotahist(DAY))
+    src = _source(folder, sessions=lambda d: None)
+    assert src.held_spans("day") == [(ms(datetime(2026, 10, 29, tzinfo=ET)), ms(datetime(2026, 10, 31, tzinfo=ET)))]
+    assert src.held_spans("minute") == []
+    tier = Tier("b3", requests_per_minute=10, history_years=None, history_start=date(2025, 1, 1))
+    me = FeedProfile("b3", tier, frozenset({"stock"}), 0)
+    left: list = []
+    with Store(tmp_path / "liminal.db") as store:
+        n = sync_bars(src, store, "PETR4.SA", "day", date(2025, 1, 1), datetime(2026, 11, 3, 21, tzinfo=ET), me=me,
+                      feeds={"b3": me}, log=lambda *_: None, left_out=left)
+        assert n == 2 and left  # the days not held are left as gaps, never asked: no NotHeld
+        assert store.coverage("PETR4.SA", "day", source="b3", include_none=True)["b3"] == src.held_spans("day")
 
 
-def test_the_history_comes_from_the_yearly_files_kept_in_the_folder_and_indexed(tmp_path):
+def test_the_history_comes_from_the_yearly_files_held_and_indexed(tmp_path):
     y2025 = cotahist([record("PETR4", day="20251229", c=3800, avg=3790), record("PETR4", day="20251230", c=3850, avg=3840),
                       record("PETR4", day="20251231", c=3870, avg=3860), record("VALE3", day="20251231", c=5500, avg=5490),
                       record("OIBR3", day="20250612", name="OI", especi="ON      NM", c=100, avg=100, isin="BROIBRACNOR1")],
@@ -188,96 +203,54 @@ def test_the_history_comes_from_the_yearly_files_kept_in_the_folder_and_indexed(
     y2026 = cotahist([record("PETR4", day="20260102", c=3900, avg=3890), record("PETR4", day="20261029", c=5200, avg=5190),
                       record("PETR4")], "20261030", "COTAHIST_A2026.TXT")
     folder = tmp_path / "sources" / "b3"
+    place(folder, "COTAHIST_A2025.ZIP", y2025)
+    place(folder, "COTAHIST_A2026.ZIP", y2026)
     holidays = lambda d: d != FINADOS  # noqa: E731
-    src, session = _source(FakeResponse(200, y2025), FakeResponse(200, y2026), FakeResponse(404, b""), folder=folder,
-                           sessions=holidays)
+    src = _source(folder, sessions=holidays)
     bars = next(src.bar_pages("PETR4.SA", date(2024, 1, 1), FINADOS, "day"))
     assert _days(bars) == [date(2025, 12, 29), date(2025, 12, 30), date(2025, 12, 31), date(2026, 1, 2), date(2026, 10, 29),
                            date(2026, 10, 30)]
     assert bars[0]["c"] == 38.0 and bars[-1] == {"t": ms(datetime(2026, 10, 30, tzinfo=ET)), "o": 52.45, "h": 53.66,
                                                   "l": 52.36, "c": 52.71, "v": 61743200.0, "vw": 52.88, "n": 77862}
-    # 2024 is before the floor (two years kept); the Monday past the 2026 file's last session is a daily file
-    assert _files(session) == ["COTAHIST_A2025.ZIP", "COTAHIST_A2026.ZIP", "COTAHIST_D02112026.ZIP"]
     assert sorted(p.name for p in folder.iterdir()) == ["COTAHIST_A2025.ZIP", "COTAHIST_A2025.db", "COTAHIST_A2026.ZIP",
                                                          "COTAHIST_A2026.db"]
-    assert (folder / "COTAHIST_A2026.ZIP").read_bytes() == y2026
     index = YearIndex(folder / "COTAHIST_A2025.ZIP")
     assert index.fresh() and index.last() == date(2025, 12, 31) and index.meta("quotes") == "5"
     assert index.listing("OIBR3").name == "OI ON NM" and index.listing("XXXX3") is None
     assert [b["c"] for b in next(src.bar_pages("VALE3.SA", date(2025, 1, 1), FINADOS, "day"))] == [55.0]
-    assert len(session.calls) == 3  # the indexes and the day's file serve every listing
-    # another run on the same folder: the indexes serve, nothing downloaded but the day past them
-    again, session2 = _source(FakeResponse(404, b""), folder=folder, sessions=holidays)
-    assert _days(next(again.bar_pages("PETR4.SA", date(2025, 12, 30), FINADOS, "day"))) == [
-        date(2025, 12, 30), date(2025, 12, 31), date(2026, 1, 2), date(2026, 10, 29), date(2026, 10, 30)]
-    assert _files(session2) == ["COTAHIST_D02112026.ZIP"]
-    # a past year's file ending before the year's last weekday (B3 closes on December 31): the weekday after its
-    # last session is asked once a run, a daily file that is not there, and read as a day without a session
-    short = cotahist([record("PETR4", day="20241230", c=3700, avg=3690)], "20250102", "COTAHIST_A2024.TXT")
-    three, session3 = _source(FakeResponse(200, short), FakeResponse(404, b""), folder=folder, years=3, sessions=holidays)
-    assert _days(next(three.bar_pages("PETR4.SA", date(2024, 12, 1), date(2024, 12, 31), "day"))) == [date(2024, 12, 30)]
-    assert _files(session3) == ["COTAHIST_A2024.ZIP", "COTAHIST_D31122024.ZIP"]
-    assert _days(next(three.bar_pages("VALE3.SA", date(2024, 12, 1), date(2024, 12, 31), "day"))) == [] and len(session3.calls) == 2
-    # weeks later, more than REFRESH_GAP weekdays past the 2026 file's last session are asked for: fetched again
-    newer = cotahist([record("PETR4", day="20260102", c=3900, avg=3890), record("PETR4", day="20261211", c=5500, avg=5490)],
-                     "20261211", "COTAHIST_A2026.TXT")
-    monday = cotahist([record("PETR4", day="20261214", c=5600, avg=5590)], "20261214", "COTAHIST_D14122026.TXT")
-    later, session3 = _source(FakeResponse(200, newer), FakeResponse(200, monday), folder=folder, today=date(2026, 12, 15),
-                              sessions=lambda d: True)
-    bars = next(later.bar_pages("PETR4.SA", date(2026, 10, 1), date(2026, 12, 14), "day"))
-    assert _files(session3) == ["COTAHIST_A2026.ZIP", "COTAHIST_D14122026.ZIP"] and [b["c"] for b in bars] == [55.0, 56.0]
-    assert YearIndex(folder / "COTAHIST_A2026.ZIP").last() == date(2026, 12, 11)
-    assert _days(next(later.bar_pages("PETR4.SA", date(2026, 10, 1), date(2026, 12, 14), "day"))) == [
-        date(2026, 12, 11), date(2026, 12, 14)] and len(session3.calls) == 2  # once a run
-    # a year just begun has no yearly file yet (404): the daily files serve it, the year asked once a run
-    jan4 = cotahist([record("PETR4", day="20270104", c=5700, avg=5690)], "20270104", "COTAHIST_D04012027.TXT")
-    fresh, session4 = _source(FakeResponse(404, b""), FakeResponse(200, jan4), *[FakeResponse(404, b"") for _ in range(9)],
-                              folder=folder, years=3, today=date(2027, 1, 5), sessions=lambda d: True)
-    assert [b["c"] for b in next(fresh.bar_pages("PETR4.SA", date(2027, 1, 4), date(2027, 1, 4), "day"))] == [57.0]
-    assert [b["c"] for b in next(fresh.bar_pages("VALE3.SA", date(2027, 1, 4), date(2027, 1, 4), "day"))] == []
-    assert _files(session4) == ["COTAHIST_A2027.ZIP", "COTAHIST_D04012027.ZIP"] and fresh.first_day() == date(2025, 1, 1)
-    # a record from the yearly files here (2025's), for a listing not in the last sessions' files (the ten weekdays
-    # before today looked at: Monday's file is read already, the rest are not there)
-    assert fresh.instrument("OIBR3.SA").name == "OI ON NM" and len(session4.calls) == 11
+    # the days it holds: each year to its last session, across the weekend and Finados
+    assert src.held_spans("day") == [(ms(datetime(2025, 1, 1, tzinfo=ET)), ms(datetime(2026, 10, 31, tzinfo=ET)))]
+    # a session past the year's last, not held: waits for its file
+    with pytest.raises(NotHeld, match="COTAHIST_D03112026.ZIP"):
+        next(_source(folder, sessions=holidays, today=date(2026, 11, 4)).bar_pages("PETR4.SA", date(2026, 11, 3),
+                                                                                    date(2026, 11, 3), "day"))
+    # records from the yearly files here when no session's file is held
+    assert src.instrument("OIBR3.SA").name == "OI ON NM"
+    assert {r["ticker"] for r in src.listings("BVMF")} == {"PETR4.SA"}  # the newest year's listings
     with pytest.raises(SourceError, match="nor in the yearly files"):
-        fresh.instrument("XXXX3.SA")
-    assert len(session4.calls) == 11
+        src.instrument("XXXX3.SA")
 
 
-def test_a_yearly_file_that_is_not_a_zip_is_an_error_and_not_kept(tmp_path):
+def test_a_held_file_that_cannot_be_read_is_said_and_kept(tmp_path):
     folder = tmp_path / "b3"
-    src, session = _source(FakeResponse(200, b"<html>Attention Required! | Cloudflare</html>"), folder=folder)
-    with pytest.raises(SourceError, match="not a zip"):
+    bad = place(folder, "COTAHIST_A2026.ZIP", b"<html>Attention Required! | Cloudflare</html>")
+    src = _source(folder, today=date(2026, 1, 5), sessions=lambda d: True)
+    with pytest.raises(SourceError, match="COTAHIST_A2026.ZIP in B3's folder cannot be read .*import it again"):
         next(src.bar_pages("PETR4.SA", date(2026, 1, 2), date(2026, 1, 2), "day"))
-    assert _files(session) == ["COTAHIST_A2026.ZIP"] and not list(folder.iterdir())
-    src, session = _source(FakeResponse(200, cotahist([record("PETR4", day="20260102")], "20260102", "COTAHIST_A2026.TXT",
-                                                      trailer=False)), folder=folder)
+    assert bad.exists() and src.held_spans("day") == []  # kept (a copy of what you gave), and not held
+    days = tmp_path / "days"
+    cut = place(days, "COTAHIST_D02012026.ZIP", cotahist([record("PETR4", day="20260102")], "20260102",
+                                                         "COTAHIST_D02012026.TXT", trailer=False))
     with pytest.raises(SourceError, match="cut short"):
-        next(src.bar_pages("PETR4.SA", date(2026, 1, 2), date(2026, 1, 2), "day"))
-    assert not list(folder.iterdir())
-
-
-def test_a_failed_yearly_refresh_keeps_the_good_year_and_the_run_goes_on(tmp_path):
-    """The review of 2026-11-21, item 26: the refresh deleted the year's index and replaced its zip before building,
-    a bad download then deleted the zip too, and the year's index (no file now) stopped the run with sqlite's "no
-    such table: meta"."""
-    folder = tmp_path / "b3"
-    y2026 = cotahist([record("PETR4", day="20260102", c=3900, avg=3890)], "20260102", "COTAHIST_A2026.TXT")
-    first, _ = _source(FakeResponse(200, y2026), folder=folder, today=date(2026, 1, 5), sessions=lambda d: True)
-    assert [b["c"] for b in next(first.bar_pages("PETR4.SA", date(2026, 1, 2), date(2026, 1, 2), "day"))] == [39.0]
-    kept = sorted(p.name for p in folder.iterdir())
-    # weeks later the refresh answers with a page that is not a zip, then one of another year: neither is kept
-    for bad in (b"<html>Attention Required! | Cloudflare</html>",
-                cotahist([record("PETR4", day="20251230")], "20251230", "COTAHIST_A2025.TXT")):
-        later, session = _source(FakeResponse(200, bad), *[FakeResponse(404, b"") for _ in range(40)], folder=folder,
-                                 today=date(2026, 2, 16), sessions=lambda d: False)
-        with pytest.raises(SourceError, match="not a zip|not in 2026"):
-            next(later.bar_pages("PETR4.SA", date(2026, 1, 2), date(2026, 2, 13), "day"))
-        assert sorted(p.name for p in folder.iterdir()) == kept and (folder / "COTAHIST_A2026.ZIP").read_bytes() == y2026
-        assert YearIndex(folder / "COTAHIST_A2026.ZIP").fresh()
-        # the run goes on with the year kept (asked for once a run)
-        assert [b["c"] for b in next(later.bar_pages("PETR4.SA", date(2026, 1, 2), date(2026, 2, 13), "day"))] == [39.0]
-        assert _files(session)[0] == "COTAHIST_A2026.ZIP" and _files(session).count("COTAHIST_A2026.ZIP") == 1
+        next(_source(days, today=date(2026, 1, 5), sessions=lambda d: True).bar_pages(
+            "PETR4.SA", date(2026, 1, 2), date(2026, 1, 2), "day"))
+    assert cut.exists()
+    # a session's file holding another day's records is never read as that session
+    place(days, "COTAHIST_D05012026.ZIP", cotahist([record("PETR4", day="20260102")], "20260105",
+                                                   "COTAHIST_D05012026.TXT"))
+    with pytest.raises(SourceError, match="a record of 2026-01-02 in COTAHIST_D05012026.ZIP"):
+        next(_source(days, today=date(2026, 1, 6), sessions=lambda d: True).bar_pages(
+            "PETR4.SA", date(2026, 1, 5), date(2026, 1, 5), "day"))
     # an index that cannot be read is the source's error, never sqlite's
     with pytest.raises(SourceError, match="COTAHIST_A2024.db cannot be read"):
         YearIndex(folder / "COTAHIST_A2024.ZIP").bars("PETR4", date(2024, 1, 1), date(2024, 12, 31))
@@ -290,19 +263,20 @@ def test_the_years_index_is_read_from_a_folder_named_relative(tmp_path, monkeypa
     path (ValueError), which fresh() does not catch, so every B3 read stopped the run. The path is made absolute first."""
     monkeypatch.chdir(tmp_path)
     folder = Path("data") / "sources" / "b3"
-    y2026 = cotahist([record("PETR4", day="20260102", c=3900, avg=3890)], "20260102", "COTAHIST_A2026.TXT")
-    src, _ = _source(FakeResponse(200, y2026), folder=folder, today=date(2026, 1, 5), sessions=lambda d: True)
+    place(folder, "COTAHIST_A2026.ZIP", cotahist([record("PETR4", day="20260102", c=3900, avg=3890)], "20260102",
+                                                 "COTAHIST_A2026.TXT"))
+    src = _source(folder, today=date(2026, 1, 5), sessions=lambda d: True)
     assert [b["c"] for b in next(src.bar_pages("PETR4.SA", date(2026, 1, 2), date(2026, 1, 2), "day"))] == [39.0]
     index = YearIndex(folder / "COTAHIST_A2026.ZIP")
     assert not index.path.is_absolute() and (tmp_path / index.path).is_file()
     assert index.fresh() and index.meta("quotes") == "1" and index.last() == date(2026, 1, 2)
 
 
-def test_listings_and_records_come_from_the_latest_sessions_files():
-    # Tuesday the 3rd: Monday's file is missing (Finados), Friday's and Thursday's are there, then nothing for a while
-    src, session = _source(FakeResponse(404, b""), FakeResponse(200, cotahist(DAY)),
-                           FakeResponse(200, cotahist(THURSDAY, "20261029", "COTAHIST_D29102026.TXT")),
-                           *[FakeResponse(404, b"") for _ in range(7)])
+def test_listings_and_records_come_from_the_latest_session_files_held(tmp_path):
+    folder = tmp_path / "b3"
+    place(folder, "COTAHIST_D30102026.ZIP", cotahist(DAY))
+    place(folder, "COTAHIST_D29102026.ZIP", cotahist(THURSDAY, "20261029", "COTAHIST_D29102026.TXT"))
+    src = _source(folder)
     rows = src.listings("BVMF")
     assert [r["ticker"] for r in rows] == ["BOVA11.SA", "BRKM5.SA", "HGLG11.SA", "IBOV11.SA", "KLBN11.SA", "PETR4.SA",
                                            "VALE3.SA"]
@@ -310,8 +284,7 @@ def test_listings_and_records_come_from_the_latest_sessions_files():
                        "kind": "stock"}
     types = {r["ticker"]: r["type"] for r in rows}
     assert (types["HGLG11.SA"], types["BOVA11.SA"], types["KLBN11.SA"], types["BRKM5.SA"]) == ("FUND", "ETF", "CS", "CS")
-    assert _files(session)[:3] == ["COTAHIST_D02112026.ZIP", "COTAHIST_D30102026.ZIP", "COTAHIST_D29102026.ZIP"]
-    assert len(session.calls) == 10 and src.listings("BVMF") == rows and len(session.calls) == 10  # once a run
+    assert src.listings("BVMF") == rows
     with pytest.raises(NotImplementedError):
         src.listings("XTAI")
     inst = src.instrument("PETR4.SA")
@@ -326,39 +299,26 @@ def test_listings_and_records_come_from_the_latest_sessions_files():
         src.instrument("7203.T")
     with pytest.raises(SourceError, match="none of the last 5 sessions"):
         src.instrument("XXXX3.SA")
-    assert len(session.calls) == 10
     assert [e.mic for e in src.exchanges()] == ["BVMF"] and src.resolutions("stock") == ("day",) and src.resolutions("fx") == ()
     assert src.serves("stock") and not src.serves("fx") and src.is_entitled("day", "PETR4.SA") and not src.archival
+    # nothing held at all: a record waits for its files (NotHeld), the directory is left as it is (no listings)
+    empty = _source(tmp_path / "nothing")
+    assert empty.listings("BVMF") == []
+    with pytest.raises(NotHeld, match="COTAHIST_D02112026.ZIP"):
+        empty.instrument("PETR4.SA")
 
 
-def test_refusals_and_the_servers_answers():
-    src, session = _source()
+def test_refusals_nothing_asked():
+    src = _source()
     with pytest.raises(NotEntitled, match="daily"):
         next(src.bar_pages("PETR4.SA", date(2026, 10, 30), date(2026, 10, 30), "minute"))
     with pytest.raises(NotEntitled, match="not a B3 listing"):
         next(src.bar_pages("7203.T", date(2026, 10, 30), date(2026, 10, 30), "day"))
     assert next(src.bar_pages("PETR4.SA", date(2020, 1, 1), date(2024, 12, 31), "day")) == []  # before the floor
-    assert session.calls == []
-    # a 429 (after the client's retries) is a RateLimited with the wait asked for, never empty bars
-    src, _ = _source(*[FakeResponse(429, b"slow down", headers={"Retry-After": "30"}) for _ in range(5)])
-    with pytest.raises(RateLimited) as e:
-        next(src.bar_pages("PETR4.SA", date(2026, 10, 30), date(2026, 10, 30), "day"))
-    assert e.value.retry_after == 30.0
-    # an answer that is not a zip (a page), or a file cut short, is an error, not an empty day
-    src, _ = _source(FakeResponse(200, b"<html>challenge</html>"))
-    with pytest.raises(SourceError, match="not a zip"):
-        next(src.bar_pages("PETR4.SA", date(2026, 10, 30), date(2026, 10, 30), "day"))
-    src, _ = _source(FakeResponse(200, cotahist(DAY, trailer=False)))
-    with pytest.raises(SourceError, match="cut short"):
-        next(src.bar_pages("PETR4.SA", date(2026, 10, 30), date(2026, 10, 30), "day"))
-    src, _ = _source(FakeResponse(503, b"down"), FakeResponse(503, b"down"), FakeResponse(503, b"down"),
-                     FakeResponse(503, b"down"), FakeResponse(503, b"down"))
-    with pytest.raises(SourceError) as e:
-        next(src.bar_pages("PETR4.SA", date(2026, 10, 30), date(2026, 10, 30), "day"))
-    assert e.value.status == 503
+    assert src.requests_made == 0
 
 
-def test_b3s_calendar_tells_a_holiday_from_a_file_not_out_yet(monkeypatch):
+def test_b3s_calendar_tells_a_holiday_from_a_session(monkeypatch):
     from liminal_libs import sessions
 
     class Calendar:  # what the library's world_calendar gives (exchange_calendars' BVMF): a span, its sessions
@@ -371,25 +331,11 @@ def test_b3s_calendar_tells_a_holiday_from_a_file_not_out_yet(monkeypatch):
     assert b3_session(FINADOS) is False and b3_session(date(2026, 11, 20)) is False and b3_session(date(2026, 10, 30)) is True
     assert b3_session(date(1995, 1, 2)) is None and b3_session(date(2028, 1, 3)) is None  # outside the calendar's span
     monkeypatch.setattr(sessions, "world_calendar", lambda name: (_ for _ in ()).throw(ImportError("no exchange_calendars")))
-    assert b3_session(FINADOS) is None  # no calendar here: the plugin's own rule (the latest weekday is not out yet)
-    src = B3Source(PublicClient("https://x.test/files", session=FakeSession([]), sleep=lambda s: None))
+    assert b3_session(FINADOS) is None  # no calendar here: a weekday it cannot judge is not bridged
+    src = B3Source(ManualClient("b3", "terms"))
     assert src.is_session is b3_session and src.years == 2  # the source asks it by default
-
-
-def test_a_failing_certificate_chain_is_an_error_at_once_never_worked_around(monkeypatch):
-    calls = []
-
-    def refuse(self, url, **kwargs):
-        calls.append(url)
-        raise requests.exceptions.SSLError("certificate verify failed: unable to get local issuer certificate")
-
-    monkeypatch.setattr(SameHostSession, "get", refuse)
-    session = B3Session()
-    assert session.verify is True
-    client = PublicClient("https://x.test/files", session=session, sleep=lambda s: None)
-    with pytest.raises(SourceError, match="verification stays on") as e:
-        client.get_bytes("/COTAHIST_D30102026.ZIP")
-    assert e.value.status == 0 and "unable to get local issuer" in str(e.value) and len(calls) == 1  # no retries
+    with pytest.raises(NotHeld):  # not held and not known as a holiday: waits for its file
+        src._quotes_on(FINADOS)
 
 
 def test_the_app_loads_it_from_this_package_with_its_own_version():
@@ -398,17 +344,18 @@ def test_the_app_loads_it_from_this_package_with_its_own_version():
     p = provider("b3")
     assert p is not None, dict(registry.errors())
     assert p.origin in {"package: plugin-integrator-b3 (plugin_integrator_b3)", "plugins/plugin-integrator-b3 (plugin_integrator_b3)"}  # its package, or its checkout in the workspace's plugin directory
-    assert p.version == version("plugin-integrator-b3") and p.api == "2.2"
+    assert p.version == version("plugin-integrator-b3") and p.api == "2.5"
     assert registry.api_refusal(p.api) is None and plugin_integrator_b3.PLUGIN.version == ""
     assert not [why for where, why in registry.errors() if "b3" in where or "b3" in why]
     row = {r["name"]: r for r in registry.menu()}["b3"]
-    assert (row["version"], row["api"], row["keys"], row["archive"]) == (version("plugin-integrator-b3"), "2.2", [], False)
+    assert (row["version"], row["api"], row["keys"], row["archive"]) == (version("plugin-integrator-b3"), "2.5", [], False)
     assert registry.plugin_feeds("b3") == ["b3"] and registry.plugin_of("b3") == "b3"
     assert [(d["where"], d["engine"]) for d in row["databases"] if d["where"].startswith("sources/")] == [("sources/b3/", "files")]
     assert any(d["where"] == "feeds/b3.db" for d in row["databases"])
+    assert registry.manual_only("b3") is MANUAL
 
 
-def test_it_keeps_its_facts(monkeypatch):
+def test_it_keeps_its_facts():
     registry.reload()
     s = load_settings(env={}, env_file=None)
     view = s.for_source("b3")
@@ -433,27 +380,26 @@ def test_it_keeps_its_facts(monkeypatch):
     assert history_years(load_settings(env={"B3_HISTORY_YEARS": "x"}, env_file=None)) == 2
     assert history_years(load_settings(env={"B3_HISTORY_YEARS": "0"}, env_file=None)) == 1
     assert first_day(2, date(2026, 11, 3)) == date(2025, 1, 1) and first_day(100, date(2026, 11, 3)) == date(1995, 1, 2)
-    # built: the public client on B3's host, its window and day cap held for the machine under its name, the
-    # folder beside the main file (none for a database in memory)
-    held = []
-    monkeypatch.setattr(plugin_integrator_b3, "limiter", lambda name, st: held.append(("window", name)))
-    monkeypatch.setattr(plugin_integrator_b3, "machine_caps", lambda client, name, st: held.append(("day", name)) or client)
+    # built: the library's ManualClient (nothing sent, ever), the folder beside the main file (none in memory)
     src = plugin_integrator_b3.PLUGIN.build(load_settings(env={"B3_HISTORY_YEARS": "3"}, env_file=None), 5)
-    assert held == [("window", "b3"), ("day", "b3")] and src.name == "b3" and src.years == 3
-    assert src.client.base_url == BASE_URL and isinstance(src.client._session, B3Session) and src.client.request_budget == 5
-    assert src.folder == s.db_path.parent / "sources" / "b3"
+    assert src.name == "b3" and src.years == 3 and isinstance(src.client, ManualClient) and src.requests_made == 0
+    assert src.folder == s.db_path.parent / "sources" / "b3" and BASE_URL.startswith("https://")
     assert plugin_integrator_b3.PLUGIN.build(replace(s, db_path=Path(":memory:")), None).folder is None
+    # it needs nothing of the internet: your browser downloads, it reads
+    assert needs.problems(plugin_integrator_b3.PLUGIN) == []
+    assert not any(row[0] == "internet" for row in plugin_integrator_b3.PLUGIN.NEEDS)
 
 
-def test_it_is_a_class_on_plugin_api_2_2():
-    """The plugin is an instance of its class (plugin API 2.2, liminal-libs 1.49.0): what it declares its class
+def test_it_is_a_class_on_plugin_api_2_5():
+    """The plugin is an instance of its class (plugin API 2.5, liminal-libs 1.114.0): what it declares its class
     attributes, what it does its methods; the registry loads it as that class."""
     assert isinstance(plugin_integrator_b3.PLUGIN, plugin_integrator_b3.B3Plugin) and isinstance(plugin_integrator_b3.PLUGIN, FeedPlugin)
-    assert plugin_integrator_b3.PLUGIN.api == "2.2" and not plugin_integrator_b3.PLUGIN.is_record
+    assert plugin_integrator_b3.PLUGIN.api == "2.5" and not plugin_integrator_b3.PLUGIN.is_record
     p = registry.reload()["b3"]
-    assert type(p) is plugin_integrator_b3.B3Plugin and p.api == "2.2" and p.name == "b3"
+    assert type(p) is plugin_integrator_b3.B3Plugin and p.api == "2.5" and p.name == "b3"
     # the hooks it gives, the rest the contract's defaults
     assert p.gives("build") and p.gives("view") and p.gives("rate") and p.gives("markets")
+    assert p.gives("wanted") and p.gives("check_file") and p.manual is MANUAL
     assert not p.gives("scan") and not p.gives("has_keys") and not p.gives("carries") and not p.has_settings
     # it declares its publication delay itself, the library's row for it still in place
     assert p.delays == {"b3": {"stock": Delay("eod")}} and p.delays["b3"] == freshness.PLAN_DELAYS["b3"]
