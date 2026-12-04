@@ -20,19 +20,41 @@ said "1 symbols wait for files not imported yet" while no file was wanted.
   built once (a tenth of a second); its sessions are the three real yearly files' days exactly (2024, 2025 and 2026 to
   Dec 3, checked read-only on 2026-12-04).
 - **A copy ending early is wanted again** (`wanted_files`): a past year's file held whose reach ends before days the
-  calendar calls sessions, with no daily file for them, is listed again ("the copy held ends ..."), so a symbol never
-  waits for a file the page does not list. This year's files are counted to the year's file's reach too.
+  calendar calls sessions, with no daily file for them, is listed again ("the copy held ends ..."), so a symbol does
+  not wait for a file the page does not list. This year's files are counted to the year's file's reach too.
 - **The listings** (`_recent`): the newest yearly file's (every listing of the year, as its latest record names it)
   with every daily file held after that file's last session over them. Until now the newest five daily files alone
   gave them whenever one was held, so one session's file imported after the years' shrank the directory to that
   session's papers. A listing missing from the newest files is retired only by the directory's own guarded rule.
   Without a yearly file, the newest five daily files, as before.
+- **The review of 0.4.1** (both fixed before it landed):
+  - **A year's final copy answers to Dec 31** (`year_final`, `YearIndex.final`, `YearIndex.imported`, `file_made`):
+    B3 packs a year's final file the night after its last session, so its header's date is that session's or the day
+    after (2025's real file says Dec 30, 2024's Dec 31) and the day before it never passed the last session. A closure
+    the calendar does not know on the year's last weekday then waited for good, and the year's file was wanted again on
+    every run (an import of the same copy changes nothing). Now a past year's copy imported after the year was over
+    (its file's change time: an import writes the copy afresh) and made (the later of its header's date and its zip
+    entry's, kept in the index as `packed`, read from the zip for an index built before) on or after the last weekday
+    past its last session that the calendar does not call a holiday is final: every weekday to Dec 31 with no record
+    is a gap. A copy imported before the year was over, or made before its last sessions (downloaded in December,
+    imported in January), is not, and is wanted again while the calendar calls a later day a session. Only a copy made
+    on the morning of that last weekday and downloaded that very day, then imported after the year, could be taken for
+    final wrongly. The live 2024 and 2025 copies are final under B3's calendar and under one calling every weekday a
+    session (PETR4.SA: 731 rows, nothing left out, nothing wanted).
+  - **A session missing between the files held is wanted** (`wanted_files`): this year's sessions were wanted only
+    after the newest day held or stored, so a session missing between two session files (or between this year's file
+    and a session file) was never listed while the symbol waited for it. Now a hole between the files held is wanted
+    whatever the database stores; a day the database stores before the first file held, or after the last, is still
+    not asked again.
 - Tests (tests/test_b3_gaps.py): Dec 31 with no record in a year's file made on Jan 2 is a gap with a calendar calling
   every weekday a session (no bar, no NotHeld, the run leaves nothing out, nothing wanted); the reach's cases; an index
   built by 0.4.0 keeps its reach from the zip; a copy made on Dec 31 at night waits and is wanted again only when the
   calendar calls Dec 31 a session; B3's calendar's Dec 31 of 2024 and 2025 from the history; the listings of the years
-  with a session's file after them. Each fails with its fix undone (logs: Desktop/planning/logs/2026-12-03/b3-manual,
-  gap-*).
+  with a session's file after them; the review's: a final copy in the real shape (header Dec 30, packed Dec 31,
+  imported in January) with a calendar calling Dec 31 a session (a gap, nothing left out or wanted), a copy imported on
+  Dec 31 or made on Dec 20 (it waits, and is wanted again), a hole between two session files and between the year's
+  file and a session file (wanted, whatever the database stores). Each fails with its fix undone (logs:
+  Desktop/planning/logs/2026-12-03/b3-manual, gap-*).
 
 ## 0.4.0 (2026-12-03)
 

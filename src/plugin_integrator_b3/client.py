@@ -287,19 +287,53 @@ def made_on(header: str) -> date | None:
         return None
 
 
-def header_made(path: Path, kind: FileKind | None = None) -> date | None:
-    """The day a held file was made, from its first record alone (through the zip's guards); None when it cannot be
-    read (its reach is then its last session's)."""
+def file_made(path: Path, kind: FileKind | None = None) -> tuple[date | None, date | None]:
+    """The day a held file was made, twice: as its header says (its first record alone, made_on) and as its zip's
+    entry is dated (B3 packs it at night: the real 2024 and 2025 files at 00:09 and 00:15 on Dec 31, their headers
+    saying Dec 31 and Dec 30), each None when it cannot be read; both through the zip's guards."""
     kind = kind or YEARLY
     try:
         z, info = manual.open_archive(path, kind)
+        try:
+            packed = date(*info.date_time[:3])
+        except (TypeError, ValueError):
+            packed = None
         with z, manual.capped(z.open(info), kind.max_unpacked) as f:
             for raw in manual.records(f):
                 line = raw.decode("latin-1")
-                return made_on(line) if line.startswith("00COTAHIST") else None
+                return (made_on(line) if line.startswith("00COTAHIST") else None), packed
     except (Refused, SourceError, zipfile.BadZipFile, OSError, zlib.error):
-        return None
-    return None
+        return None, None
+    return None, packed
+
+
+def header_made(path: Path, kind: FileKind | None = None) -> date | None:
+    """The day a held file was made, as its header says (file_made); None when it cannot be read (its reach is then
+    its last session's)."""
+    return file_made(path, kind)[0]
+
+
+def year_final(year: int, last: date | None, made: "list[date | None]", imported: date | None, today: date,
+               is_session: Callable[[date], bool | None]) -> bool:
+    """Whether a past year's copy held is B3's final one, so every weekday after its last session to Dec 31 is a day
+    without a session, a gap whatever the calendar says (0.4.1, the review: B3 packs a year's final file the night
+    after its last session, so its header's date is that session's or the next day's, never past it, and the file
+    alone cannot tell a closure the calendar does not know from a copy taken before a later session). It is when:
+      - the year is over (today after Dec 31) and the copy was imported after it too (`imported`: the day the copy
+        landed, its file's change time; B3 never renews a year's file once the year is over), and
+      - B3 made it (the later of its header's date and its zip entry's, never after it landed) on or after the last
+        weekday past its last session that the calendar does not call a holiday (a copy made before then, downloaded
+        in December and imported in January, can miss sessions: it is not final, and the year's file is wanted again).
+    Only a copy made on the morning of that last weekday and downloaded that very day, then imported after the year,
+    could be taken for final wrongly; nothing else is."""
+    end = date(year, 12, 31)
+    if last is None or imported is None or today <= end or imported <= end:
+        return False
+    after = [d for d in weekdays(last + timedelta(days=1), end) if is_session(d) is not False]
+    if not after:
+        return True
+    when = [d for d in made if d is not None]
+    return bool(when) and min(max(when), imported) >= after[-1]
 
 
 def year_reach(year: int, last: date | None, made: date | None, today: date | None = None) -> date | None:
@@ -381,7 +415,7 @@ class YearIndex:
     def __init__(self, zip_path: Path):
         self.zip = zip_path
         self.path = zip_path.with_suffix(".db")
-        self._made: date | bool | None = None  # the day the file was made (made); False: it cannot be read
+        self._made: tuple[date | None, date | None] | None = None  # the days it was made (file_made), read once
 
     def _stamp(self) -> str:
         st = self.zip.stat()
@@ -417,18 +451,44 @@ class YearIndex:
         value = self.meta("last")
         return _date(int(value)) if value else None
 
-    def made(self) -> date | None:
-        """The day the file was made, as its header says: kept in the index since 0.4.1; for an index built before,
-        read once from the zip's first record (header_made)."""
+    def _made_days(self) -> tuple[date | None, date | None]:
+        """The days the file was made (its header's, its zip entry's): kept in the index since 0.4.1; for an index
+        built before, read once from the zip (file_made)."""
         if self._made is None:
-            value = self.meta("made")
-            self._made = (_date(int(value)) if value and value.isdigit() else header_made(self.zip)) or False
-        return self._made or None
+            kept = tuple(_date(int(v)) if v and v.isdigit() else None for v in (self.meta("made"), self.meta("packed")))
+            read = file_made(self.zip) if None in kept else (None, None)
+            self._made = (kept[0] or read[0], kept[1] or read[1])
+        return self._made
 
-    def reach(self, today: date | None = None) -> date | None:
-        """The last day the file answers for (year_reach): its last session, or the day before it was made."""
+    def made(self) -> date | None:
+        """The day the file was made, as its header says (_made_days)."""
+        return self._made_days()[0]
+
+    def imported(self) -> date | None:
+        """The day the copy landed here: its file's change time (an import writes the copy afresh); None when it is
+        not here."""
+        try:
+            return datetime.fromtimestamp(self.zip.stat().st_mtime, ET).date()
+        except (OSError, ValueError, OverflowError):
+            return None
+
+    def final(self, today: date | None = None, is_session: Callable[[date], bool | None] | None = None) -> bool:
+        """Whether it is B3's final copy of a year over (year_final)."""
         last = self.last()
-        return year_reach(last.year, last, self.made(), today) if last is not None else None
+        if last is None:
+            return False
+        return year_final(last.year, last, list(self._made_days()), self.imported(),
+                          today or datetime.now(ET).date(), is_session or (lambda d: None))
+
+    def reach(self, today: date | None = None, is_session: Callable[[date], bool | None] | None = None) -> date | None:
+        """The last day the file answers for: Dec 31 for a year's final copy (final), else year_reach (its last
+        session, or the day before it was made)."""
+        last = self.last()
+        if last is None:
+            return None
+        if self.final(today, is_session):
+            return date(last.year, 12, 31)
+        return year_reach(last.year, last, self.made(), today)
 
     def build(self, kind: FileKind = YEARLY, year: int | None = None) -> None:
         """One pass over the zip into a new index (the old one replaced only when the new is complete), through the
@@ -442,7 +502,7 @@ class YearIndex:
             latest: dict[str, Quote] = {}
             batch: list[tuple] = []
             n, last = 0, None
-            made = header_made(self.zip, kind)
+            made, packed = file_made(self.zip, kind)
             z, info = manual.open_archive(self.zip, kind)
             with z, manual.capped(z.open(info), kind.max_unpacked) as f:
                 for q in quotes_in(manual.records(f), year=year, name=self.zip.name):
@@ -470,7 +530,8 @@ class YearIndex:
             con.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)",
                             [("stamp", self._stamp()), ("last", str(_num(last))), ("quotes", str(n)),
                              ("built", datetime.now(timezone.utc).isoformat(timespec="seconds"))]
-                            + ([("made", str(_num(made)))] if made is not None else []))
+                            + ([("made", str(_num(made)))] if made is not None else [])
+                            + ([("packed", str(_num(packed)))] if packed is not None else []))
             con.commit()
         except BaseException:
             con.close()
@@ -576,7 +637,7 @@ class B3Source(Archive):
             for year in self.held_years():
                 try:
                     index = self._year(year, date(year, 12, 31))
-                    last = index.reach(self._today()) if index is not None else None
+                    last = index.reach(self._today(), self.is_session) if index is not None else None
                 except SourceError:
                     continue  # a year that cannot be read is not held (its page says so)
                 if last is not None:
@@ -732,7 +793,7 @@ class B3Source(Archive):
         for year in range(first.year, last.year + 1):
             lo, hi = max(first, date(year, 1, 1)), min(last, date(year, 12, 31))
             index = self._year(year, hi)
-            covered = index.reach(self._today()) if index is not None else None  # no record to it: no session
+            covered = index.reach(self._today(), self.is_session) if index is not None else None  # to it: a gap
             if index is not None:
                 bars += index.bars(code, lo, hi)
             for d in weekdays(lo if covered is None else max(lo, covered + timedelta(days=1)), hi):
@@ -826,32 +887,43 @@ def _short(d: date) -> str:
 
 def wanted_files(folder: Path | None, years: int, today: date, held: list, stored_through: date | None,
                  is_session: Callable[[date], bool | None] = b3_session) -> list[Wanted]:
-    """The files B3 wants and does not hold, newest first: this year's sessions after the newest day held or stored
-    (the year's file first when more than REFRESH_GAP of them are missing: one file for them all), at most
-    DAILY_WANTED of them; then each year kept before this one whose yearly file is not held, or whose copy held ends
-    (its reach) before a day B3's calendar calls a session that no daily file held answers (0.4.1: a copy of the year's
-    file taken before the year ended; the newer copy is wanted, so a symbol never waits for a file not listed)."""
+    """The files B3 wants and does not hold, newest first: this year's sessions not held, after the newest day held or
+    stored or in a hole between the files held (the year's file first when more than REFRESH_GAP of them are missing:
+    one file for them all), at most DAILY_WANTED of them; then each year kept before this one whose yearly file is not
+    held, or whose copy held ends (its reach) before a day B3's calendar calls a session that no daily file held
+    answers (0.4.1: a copy of the year's file taken before the year ended, or made before its last sessions; the newer
+    copy is wanted)."""
     by_kind: dict[str, dict[str, object]] = {"daily": {}, "yearly": {}}
     for h in held:
         by_kind.setdefault(h.kind, {})[h.name] = h
     out: list[Wanted] = []
     newest = latest_weekday(today - timedelta(days=1))  # the newest session whose file is out
     jan1 = date(today.year, 1, 1)
-    ends = [h.last for h in held if h.kind == "daily" and h.last >= jan1]
+    year_to = None  # this year's file's reach: the days to it are held
     if folder is not None and yearly_name(today.year) in by_kind["yearly"]:
         index = YearIndex(folder / yearly_name(today.year))
         try:
-            last = index.reach(today) if index.fresh() else None
+            year_to = index.reach(today, is_session) if index.fresh() else None
         except SourceError:
-            last = None
-        if last is not None:
-            ends.append(last)
-    if stored_through is not None and stored_through >= jan1:
-        ends.append(stored_through)
-    covered = max(ends) if ends else jan1 - timedelta(days=1)
+            year_to = None
     held_daily = {h.first for h in held if h.kind == "daily"}
-    missing = [d for d in weekdays(max(covered + timedelta(days=1), jan1), newest)
-               if d not in held_daily and is_session(d) is not False]
+    this_year = sorted(d for d in held_daily if d >= jan1)
+    files_to = max([d for d in (year_to, this_year[-1] if this_year else None) if d is not None], default=None)
+    files_from = jan1 if year_to is not None else this_year[0] if this_year else None
+    stored = stored_through if stored_through is not None and stored_through >= jan1 else None
+
+    def wants(d: date) -> bool:
+        """A session of this year not held: after every day held or stored, or a hole between the files held (0.4.1,
+        the review: a session missing between two session files was never listed, and the symbol waited for it with
+        nothing wanted; a day the database stores before the first file held is not asked again)."""
+        if d in held_daily or (year_to is not None and d <= year_to):
+            return False
+        hole = files_from is not None and files_from < d < files_to
+        if not hole and stored is not None and d <= stored:
+            return False
+        return is_session(d) is not False
+
+    missing = [d for d in weekdays(jan1, newest) if wants(d)]
     if len(missing) > REFRESH_GAP:
         out.append(Wanted("yearly", yearly_name(today.year), YEARLY.url.format(yyyy=today.year), jan1,
                           min(newest, date(today.year, 12, 31)),
@@ -869,7 +941,7 @@ def wanted_files(folder: Path | None, years: int, today: date, held: list, store
                               date(year, 12, 31), f"the history kept (B3_HISTORY_YEARS = {years} reaches back to "
                                                   f"{floor})"))
             continue
-        ends = _held_reach(folder, year, today)
+        ends = _held_reach(folder, year, today, is_session)
         if ends is None or ends >= date(year, 12, 31):
             continue
         after = [d for d in weekdays(ends + timedelta(days=1), date(year, 12, 31))
@@ -881,13 +953,14 @@ def wanted_files(folder: Path | None, years: int, today: date, held: list, store
     return out
 
 
-def _held_reach(folder: Path | None, year: int, today: date) -> date | None:
+def _held_reach(folder: Path | None, year: int, today: date,
+                is_session: Callable[[date], bool | None] = b3_session) -> date | None:
     """A held year's file's reach (YearIndex.reach), when its index is here and fresh; None when it cannot say."""
     if folder is None:
         return None
     index = YearIndex(folder / yearly_name(year))
     try:
-        return index.reach(today) if index.fresh() else None
+        return index.reach(today, is_session) if index.fresh() else None
     except SourceError:
         return None
 
