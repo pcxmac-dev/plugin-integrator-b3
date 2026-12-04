@@ -26,6 +26,13 @@ collection ("vedada a coleta automatizada"), so automatic downloads are off for 
   calls (none used now) and areas say so.
 - Tests: the reading tests on files placed in a tmp folder (no FakeSession, no request), the wanted files, the
   checks, the held spans, and an import end to end from a tmp folder standing in for Downloads. LICENSE untouched.
+- The review's fixes: `bar_pages` takes a datetime `end` as exclusive (the collector's held spans end at midnight of
+  the day after the last held), so that next day is never asked and a held run ending Monday to Thursday is stored,
+  not NotHeld for the day after it. A year's check refuses a file naming more than `MAX_CODES` (50,000) distinct
+  listings, so what a crafted file can make it hold in memory is bounded. A deflate stream that cannot be unpacked is
+  refused in words (through the library's `manual.capped`). The card's limits, the `history_years` and `B3Plugin`
+  docstrings, the `YEARS_VAR` comment and the CI comment (plugin API 2.5, liminal-libs 1.114.0) no longer say it
+  fetches.
 
 ## 0.3.2 (2026-11-27)
 

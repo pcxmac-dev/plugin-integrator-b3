@@ -163,6 +163,37 @@ def test_a_years_file_is_checked_and_indexed_beside_the_copy(tmp_path):
     refused(older, "COTAHIST_A2025.ZIP", "older than the COTAHIST_A2025.ZIP held", status=409)
 
 
+def test_a_years_file_naming_more_listings_than_b3_has_is_refused(tmp_path, monkeypatch):
+    """What a crafted year's file can make the check hold is bounded: past MAX_CODES distinct listings it is not B3's
+    file (review, 0.4.0; a stand-in ceiling of 2 here)."""
+    from plugin_integrator_b3 import client
+
+    monkeypatch.setattr(client, "MAX_CODES", 2)
+    folder = tmp_path / "b3"
+    folder.mkdir()
+    three = cotahist([record(c, day="20250102") for c in ("PETR4", "VALE3", "ITUB4")], "20250103", "COTAHIST_A2025.TXT")
+    p = _staged(folder, "COTAHIST_A2025.ZIP", three)
+    with pytest.raises(Refused, match="names more than 2 listings: not B3's file") as e:
+        check(p, YEARLY, _fields("COTAHIST_A2025.ZIP"), folder, 2, TODAY)
+    assert e.value.status == 422 and not p.with_suffix(".db").exists()
+    # a listing named again is not another: two listings over many days pass
+    two = cotahist([record(c, day=d) for c in ("PETR4", "VALE3") for d in ("20250102", "20250103", "20251230")],
+                   "20251231", "COTAHIST_A2025.TXT")
+    got = check(_staged(folder, "COTAHIST_A2025.ZIP", two), YEARLY, _fields("COTAHIST_A2025.ZIP"), folder, 2, TODAY)
+    assert got.records == 6
+
+
+def test_a_file_whose_data_cannot_be_unpacked_is_refused_in_words(tmp_path):
+    """Sound headers, a deflate stream that is not (its first block of the reserved type): zlib.error becomes a
+    refusal (422), never the app's 500 (review, 0.4.0)."""
+    raw = bytearray(cotahist(DAY))
+    raw[30 + len("COTAHIST_D30102026.TXT")] = 0x07  # the local header, its name (no extra field): the stream's first byte
+    p = _staged(tmp_path, "COTAHIST_D30102026.ZIP", bytes(raw))
+    with pytest.raises(Refused, match="damaged") as e:
+        check(p, DAILY, _fields("COTAHIST_D30102026.ZIP"), None, 2, TODAY)
+    assert e.value.status == 422
+
+
 # -- the days held, and an import end to end --------------------------------------------------------------------------
 
 def test_held_spans_and_held_since(tmp_path):

@@ -195,6 +195,44 @@ def test_a_collector_run_asks_only_the_days_held(tmp_path):
         assert store.coverage("PETR4.SA", "day", source="b3", include_none=True)["b3"] == src.held_spans("day")
 
 
+def _run(src, store, now):
+    tier = Tier("b3", requests_per_minute=10, history_years=None, history_start=date(2025, 1, 1))
+    me = FeedProfile("b3", tier, frozenset({"stock"}), 0)
+    left: list = []
+    n = sync_bars(src, store, "PETR4.SA", "day", date(2025, 1, 1), now, me=me, feeds={"b3": me}, log=lambda *_: None,
+                  left_out=left)
+    return n, left
+
+
+def test_a_run_ending_midweek_stores_the_days_held_and_never_asks_the_next(tmp_path):
+    """The collector's span ends at midnight of the day after the last held (half-open): that next day is never
+    asked, so a held run ending Monday to Thursday is stored, not NotHeld for the day after it (review, 0.4.0)."""
+    folder = tmp_path / "sources" / "b3"
+    place(folder, "COTAHIST_D29102026.ZIP", cotahist(THURSDAY, "20261029", "COTAHIST_D29102026.TXT"))
+    src = _source(folder, sessions=lambda d: True)  # every weekday a session: a day asked and not held is NotHeld
+    assert src.held_spans("day") == [(ms(datetime(2026, 10, 29, tzinfo=ET)), ms(datetime(2026, 10, 30, tzinfo=ET)))]
+    with Store(tmp_path / "liminal.db") as store:
+        n, left = _run(src, store, datetime(2026, 11, 3, 21, tzinfo=ET))
+        assert n == 1 and left
+        assert store.coverage("PETR4.SA", "day", source="b3", include_none=True)["b3"] == src.held_spans("day")
+    # asked directly over a half-open span, the day starting at its end is not asked either
+    bars = next(src.bar_pages("PETR4.SA", datetime(2026, 10, 29, tzinfo=ET), datetime(2026, 10, 30, tzinfo=ET), "day"))
+    assert _days(bars) == [date(2026, 10, 29)]
+
+
+def test_a_current_years_file_ending_midweek_is_stored_with_today_the_next_weekday(tmp_path):
+    folder = tmp_path / "sources" / "b3"
+    place(folder, "COTAHIST_A2026.ZIP", cotahist([record("PETR4", day="20260102", c=3900, avg=3890),
+                                                  record("PETR4", day="20261029", c=5200, avg=5190)],
+                                                 "20261029", "COTAHIST_A2026.TXT"))
+    src = _source(folder, years=1, today=date(2026, 10, 30), sessions=lambda d: True)
+    assert src.held_spans("day") == [(ms(datetime(2026, 1, 1, tzinfo=ET)), ms(datetime(2026, 10, 30, tzinfo=ET)))]
+    with Store(tmp_path / "liminal.db") as store:
+        n, _ = _run(src, store, datetime(2026, 10, 30, 21, tzinfo=ET))
+        assert n == 2
+        assert store.coverage("PETR4.SA", "day", source="b3", include_none=True)["b3"] == src.held_spans("day")
+
+
 def test_the_history_comes_from_the_yearly_files_held_and_indexed(tmp_path):
     y2025 = cotahist([record("PETR4", day="20251229", c=3800, avg=3790), record("PETR4", day="20251230", c=3850, avg=3840),
                       record("PETR4", day="20251231", c=3870, avg=3860), record("VALE3", day="20251231", c=5500, avg=5490),

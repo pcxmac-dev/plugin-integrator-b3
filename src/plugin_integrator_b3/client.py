@@ -64,6 +64,7 @@ KEPT_BDI = frozenset(STANDARD_LOT + FUNDS)
 RECORD = 245
 DAY_CACHE = 64  # daily files held in memory for the run (about 600 quotes each), the oldest let go
 LISTING_SESSIONS = 5  # the sessions whose files list the listings: a paper trading some days only is still listed
+MAX_CODES = 50_000  # distinct listings a year's file may name (B3's cash market has about 2,000): more is not its file
 REFRESH_GAP = 20  # sessions of this year not held: more of them, and the year's file is listed first (one for them all)
 DAILY_WANTED = 20  # session files listed at most
 DAILY_RE = re.compile(r"COTAHIST_D(\d{2})(\d{2})(\d{4})\.ZIP")
@@ -363,6 +364,9 @@ class YearIndex:
                     was = latest.get(q.code)
                     if was is None or q.day >= was.day:
                         latest[q.code] = q
+                        if was is None and len(latest) > MAX_CODES:  # what a crafted file can make it hold, bounded
+                            raise SourceError(200, f"{self.zip.name} names more than {MAX_CODES:,} listings: not B3's "
+                                                   "file")
                     if len(batch) >= 5000:
                         con.executemany(insert, batch)
                         batch.clear()
@@ -615,7 +619,10 @@ class B3Source(Archive):
         if code is None:
             raise NotEntitled(0, f"{ticker} is not a B3 listing (PETR4.SA)")
         a, b = bounds(start, end, ET)
-        first, last = max(_date_of(start), self.first_day()), min(_date_of(end), self._today())
+        # [start, end) is half-open for datetimes (the collector's spans end at midnight of the day after the last
+        # one held): the day that starts at `end` is never asked, nor a day whose bar falls outside [a, b)
+        last = _date_of(end - timedelta(microseconds=1)) if isinstance(end, datetime) else end
+        first, last = max(_date_of(start), self.first_day()), min(last, self._today())
         bars: list[dict] = []
         for year in range(first.year, last.year + 1):
             lo, hi = max(first, date(year, 1, 1)), min(last, date(year, 12, 31))
@@ -624,6 +631,8 @@ class B3Source(Archive):
             if index is not None:
                 bars += index.bars(code, lo, hi)
             for d in weekdays(lo if covered is None else max(lo, covered + timedelta(days=1)), hi):
+                if not a <= day_ms(d) < b:
+                    continue
                 q = self._quotes_on(d).get(code)
                 if q is not None:
                     bars.append(q.bar)

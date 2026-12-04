@@ -39,6 +39,8 @@ def test_it_declares_b3s_files_soundly_with_every_part_and_what_it_does_with_eac
     assert not any(c.writes or c.costs for c in COTAHIST.calls) and "CD-ROM" in COTAHIST.costs
     assert "coleta automatizada" in COTAHIST.limits and "personal use" in COTAHIST.limits
     assert "nothing is downloaded automatically" in COTAHIST.limits
+    assert "asks it nothing" in COTAHIST.limits and "a minute" not in COTAHIST.limits  # no rate it asks at (review)
+    assert "fetched" not in (b3.history_years.__doc__ or "") and "file host" not in (b3.B3Plugin.__doc__ or "")
     assert COTAHIST.verified == "2026-11-11" and all(u.startswith("https://") for u in urls(b3.PLUGIN.apis))
 
 

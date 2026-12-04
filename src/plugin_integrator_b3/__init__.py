@@ -49,7 +49,7 @@ NAME = "b3"
 TIER = Tier(NAME, requests_per_minute=10, history_years=None, history_start=START)
 PER_RUN, PER_DAY = 100, 400
 RATE = (10, 60.0)
-YEARS_VAR = "B3_HISTORY_YEARS"  # the yearly files fetched: the current year's and this many minus one before it
+YEARS_VAR = "B3_HISTORY_YEARS"  # the yearly files kept: the current year's and this many minus one before it
 YEARS_DEFAULT = 2
 # the files the person imported, and an index of each year's cash-market quotes beside it (API 1.8)
 FILES = Database("sources/b3/", "the COTAHIST files you imported (yearly COTAHIST_A<year>.ZIP, each with its index "
@@ -65,7 +65,7 @@ MANUAL = ManualDownloads(reason=REASON,
 
 def history_years(settings) -> int:
     """B3_HISTORY_YEARS among the settings' plugin variables: how many calendar years of yearly files
-    are fetched, the current one counted (default 2; at least 1; a value that is not a number: the
+    are kept, the current one counted (default 2; at least 1; a value that is not a number: the
     default)."""
     raw = (settings.env.get(YEARS_VAR) or "").strip()
     try:
@@ -77,7 +77,7 @@ def history_years(settings) -> int:
 
 class B3Plugin(FeedPlugin):
     """The feed as a class (plugin API 2.2): what it declares its class attributes, what it does its
-    methods (`view`: its plan with the floor the years kept set; `build`: its source on B3's file host;
+    methods (`view`: its plan with the floor the years kept set; `build`: its source on the files you imported;
     `rate` and `markets`; `api_facts`), the rest the contract's defaults."""
 
     api = "2.5"  # the contract it needs (exchanges, databases, delays; 2.2: apis; 2.5: manual); its version: the distribution's

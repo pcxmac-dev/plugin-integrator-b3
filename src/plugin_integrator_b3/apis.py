@@ -44,8 +44,8 @@ COTAHIST = Api(
     base="https://bvmf.bmfbovespa.com.br/InstDados/SerHist",
     version="the layout COTAHIST.AAAA.TXT, revision 02 (2020-10-05)",
     auth="none",
-    limits=("none published (a public file server: a session's file about 600 KB, a year's 60 to 90 MB; asked at 10 "
-            "a minute, 100 a run, 400 a day here). The Portuguese page forbids automated collection of what it offers "
+    limits=("none published (a public file server: a session's file about 600 KB, a year's 60 to 90 MB; the plugin "
+            "asks it nothing since 0.4.0). The Portuguese page forbids automated collection of what it offers "
             "(\"vedada a coleta automatizada\"), and B3's terms of use allow the site's data for personal use only, "
             "anything else by B3's prior written consent; here nothing is downloaded automatically: you download the "
             "files"),
