@@ -221,7 +221,8 @@ def test_an_import_from_your_downloads_end_to_end(tmp_path):
     data.mkdir()
     dl = tmp_path / "Downloads"
     dl.mkdir()
-    (dl / "COTAHIST_D30102026 (1).ZIP").write_bytes(cotahist(DAY))
+    made = cotahist(DAY)  # (once: a zip's entry is dated when it is written, so two makings can differ)
+    (dl / "COTAHIST_D30102026 (1).ZIP").write_bytes(made)
     (dl / "COTAHIST_D30102026.ZIP.crdownload").write_bytes(b"x")
     settings = SimpleNamespace(db_path=data / "liminal.db", read_only=False, env={})
     folder = downloads.Folder(downloads.token_of(dl), "Downloads", "windows", dl, True)
@@ -233,7 +234,7 @@ def test_an_import_from_your_downloads_end_to_end(tmp_path):
         imp = manual.import_found(b3.PLUGIN, settings, store, [folder], folder=f.token, name=f.name, size=f.size,
                                   mtime_ns=f.mtime_ns, log=log.append)
     assert imp.name == "COTAHIST_D30102026.ZIP" and imp.records == 6
-    assert (data / "sources" / "b3" / "daily" / "COTAHIST_D30102026.ZIP").read_bytes() == cotahist(DAY)
+    assert (data / "sources" / "b3" / "daily" / "COTAHIST_D30102026.ZIP").read_bytes() == made
     assert (dl / "COTAHIST_D30102026 (1).ZIP").exists()  # yours stays where it is
     assert log == ["b3: COTAHIST_D30102026.ZIP imported (1 KB; 2026-10-30)"] or log[0].startswith(
         "b3: COTAHIST_D30102026.ZIP imported (")
