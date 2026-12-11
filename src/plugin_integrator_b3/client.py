@@ -36,6 +36,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import zipfile
@@ -406,6 +407,50 @@ CREATE TABLE listings (code TEXT PRIMARY KEY, day INTEGER, bdi TEXT, name TEXT, 
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
+# one lock per index path: two builds of one year publish one at a time, and a build of another year does not wait
+_publication_locks: dict[str, threading.Lock] = {}
+_publication_locks_guard = threading.Lock()
+
+
+def _publication_lock(dest: Path) -> threading.Lock:
+    """The lock for putting one finished index in its place. Keyed by the destination, so two builds of the same
+    file cannot pass the stamp check and rename together."""
+    key = os.path.normcase(os.path.abspath(dest))
+    with _publication_locks_guard:
+        lock = _publication_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _publication_locks[key] = lock
+        return lock
+
+
+def _unique_index_temp(dest: Path) -> Path:
+    """A new temporary beside `dest` that belongs to this build alone (never a shared `<name>.tmp` another build
+    could unlink). Created exclusively, with the mode this process's files have."""
+    folder = dest.parent
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    for _ in range(100):
+        path = folder / f"{dest.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        try:
+            fd = os.open(path, flags)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return path
+    raise SourceError(0, f"no temporary name beside {dest.name}")
+
+
+def _index_stamp(path: Path) -> str | None:
+    """The stamp written into a finished index at `path`, or None when it is not one (missing, unread, or still
+    being written)."""
+    try:
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as con:
+            row = con.execute("SELECT value FROM meta WHERE key = ?", ("stamp",)).fetchone()
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+    return row[0] if row else None
+
 
 class YearIndex:
     """A yearly file's kept quotes in a SQLite file beside it (COTAHIST_A2026.db): built once from the
@@ -491,55 +536,76 @@ class YearIndex:
         return year_reach(last.year, last, self.made(), today)
 
     def build(self, kind: FileKind = YEARLY, year: int | None = None) -> None:
-        """One pass over the zip into a new index (the old one replaced only when the new is complete), through the
-        zip's guards (manual.open_archive, capped reads); with `year`, every record of that year."""
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.unlink(missing_ok=True)
-        con = sqlite3.connect(tmp)
+        """One pass over the zip into a new index (the old one replaced only when the new is complete and still
+        that zip), through the zip's guards (manual.open_archive, capped reads); with `year`, every record of that
+        year. The temporary is this build's alone, beside the index. Publication of one destination waits its turn
+        and keeps the file only when the zip is still the copy that was indexed. A failure removes that temporary
+        and no other build's file."""
+        stamp = self._stamp()  # the copy about to be read; checked again under the lock before it is published
+        tmp = _unique_index_temp(self.path)
         try:
-            con.executescript("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;" + SCHEMA)
-            insert = "INSERT OR REPLACE INTO bars VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            latest: dict[str, Quote] = {}
-            batch: list[tuple] = []
-            n, last = 0, None
-            made, packed = file_made(self.zip, kind)
-            z, info = manual.open_archive(self.zip, kind)
-            with z, manual.capped(z.open(info), kind.max_unpacked) as f:
-                for q in quotes_in(manual.records(f), year=year, name=self.zip.name):
-                    n += 1
-                    b = q.bar
-                    batch.append((q.code, _num(q.day), b["o"], b["h"], b["l"], b["c"], b["vw"], b["v"], b["n"]))
-                    if last is None or q.day > last:
-                        last = q.day
-                    was = latest.get(q.code)
-                    if was is None or q.day >= was.day:
-                        latest[q.code] = q
-                        if was is None and len(latest) > MAX_CODES:  # what a crafted file can make it hold, bounded
-                            raise SourceError(200, f"{self.zip.name} names more than {MAX_CODES:,} listings: not B3's "
-                                                   "file")
-                    if len(batch) >= 5000:
-                        con.executemany(insert, batch)
-                        batch.clear()
-            if batch:
-                con.executemany(insert, batch)
-            if not n or last is None:
-                raise SourceError(200, f"no cash-market quotes in {self.zip.name} (its layout changed?)")
-            con.executemany("INSERT OR REPLACE INTO listings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                            [(q.code, _num(q.day), q.bdi, q.name, q.especi, q.isin, q.currency, q.factor)
-                             for q in latest.values()])
-            con.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)",
-                            [("stamp", self._stamp()), ("last", str(_num(last))), ("quotes", str(n)),
-                             ("built", datetime.now(timezone.utc).isoformat(timespec="seconds"))]
-                            + ([("made", str(_num(made)))] if made is not None else [])
-                            + ([("packed", str(_num(packed)))] if packed is not None else []))
-            con.commit()
+            con = sqlite3.connect(tmp)
+            try:
+                con.executescript("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;" + SCHEMA)
+                insert = "INSERT OR REPLACE INTO bars VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                latest: dict[str, Quote] = {}
+                batch: list[tuple] = []
+                n, last = 0, None
+                made, packed = file_made(self.zip, kind)
+                z, info = manual.open_archive(self.zip, kind)
+                with z, manual.capped(z.open(info), kind.max_unpacked) as f:
+                    for q in quotes_in(manual.records(f), year=year, name=self.zip.name):
+                        n += 1
+                        b = q.bar
+                        batch.append((q.code, _num(q.day), b["o"], b["h"], b["l"], b["c"], b["vw"], b["v"], b["n"]))
+                        if last is None or q.day > last:
+                            last = q.day
+                        was = latest.get(q.code)
+                        if was is None or q.day >= was.day:
+                            latest[q.code] = q
+                            if was is None and len(latest) > MAX_CODES:  # what a crafted file can make it hold, bounded
+                                raise SourceError(200, f"{self.zip.name} names more than {MAX_CODES:,} listings: not "
+                                                       "B3's file")
+                        if len(batch) >= 5000:
+                            con.executemany(insert, batch)
+                            batch.clear()
+                if batch:
+                    con.executemany(insert, batch)
+                if not n or last is None:
+                    raise SourceError(200, f"no cash-market quotes in {self.zip.name} (its layout changed?)")
+                con.executemany("INSERT OR REPLACE INTO listings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                [(q.code, _num(q.day), q.bdi, q.name, q.especi, q.isin, q.currency, q.factor)
+                                 for q in latest.values()])
+                con.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)",
+                                [("stamp", stamp), ("last", str(_num(last))), ("quotes", str(n)),
+                                 ("built", datetime.now(timezone.utc).isoformat(timespec="seconds"))]
+                                + ([("made", str(_num(made)))] if made is not None else [])
+                                + ([("packed", str(_num(packed)))] if packed is not None else []))
+                con.commit()
+            finally:
+                con.close()
+            self._publish(tmp, stamp)
         except BaseException:
-            con.close()
-            tmp.unlink(missing_ok=True)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise
-        con.close()
-        os.replace(tmp, self.path)
         self._made = None
+
+    def _publish(self, tmp: Path, stamp: str) -> None:
+        """Put this build's finished temporary in the index's place. Serialized per destination. Refused, and the
+        temporary left for the caller to remove, when the zip is no longer the copy that was indexed or the temporary
+        is not that finished index."""
+        with _publication_lock(self.path):
+            try:
+                current = self._stamp()
+            except OSError:
+                current = None
+            written = _index_stamp(tmp)
+            if written != stamp or current != stamp:
+                raise SourceError(0, f"{self.zip.name} changed while its index was built")
+            os.replace(tmp, self.path)
 
     def bars(self, code: str, lo: date, hi: date) -> list[dict]:
         """A listing's day bars from lo to hi (both included), oldest first."""
